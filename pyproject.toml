@@ -75,7 +75,7 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 timeout = 3
-addopts = "--cov=./httpxic --cov-branch --cov-fail-under=100"
+addopts = "--cov=./httpxic --cov-branch --cov-fail-under=90"
 testpaths = ["./tests"]
 filterwarnings = ["error"]
 

@@ -19,7 +19,7 @@ from httpxic import (
     options,
     post,
 )
-from httpxic.decorators import _adapter
+from httpxic.endpoints import _adapter
 from tests.conftest import resolve
 
 if TYPE_CHECKING:

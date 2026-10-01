@@ -25,7 +25,7 @@ from httpxic import (
     get,
     post,
 )
-from httpxic.decorators import (
+from httpxic.endpoints import (
     _adapter,
     _marker_from_annotation,
     _quote_path_value,

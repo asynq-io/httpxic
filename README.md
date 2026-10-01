@@ -27,6 +27,8 @@ Python **3.10+**. `httpx2` and `pydantic` v2 are installed as dependencies.
 
 ```shell
 uv add httpxic
+uv add 'httpxic[codegen]'         # `httpxic generate`, see below
+uv add 'httpxic[opentelemetry]'   # OpenTelemetry tracing, see `instrument`
 ```
 
 ## Usage
@@ -37,7 +39,7 @@ from typing import Annotated
 import httpx2
 from pydantic import BaseModel
 
-from httpxic import APIClient, ClientT, Query, delete, get, patch, post, put
+from httpxic import APIClient, Query, delete, get, patch, post, put
 
 # valid annotations are:
 # Query, Path (optional), Header, Cookie, Body, Form, File
@@ -57,7 +59,7 @@ class UpdateUser(BaseModel):
     email: str | None = None
 
 
-class UserClient(APIClient[ClientT]):
+class UserClient(APIClient):
     @get("/users/{user_id}")
     def retrieve_user(self, user_id: int) -> User: ...
 
@@ -497,21 +499,12 @@ with, configured however you like (`base_url`, `auth`, `headers`, `timeout`,
 
 | Option             | Default | Meaning                                                                 |
 | ------------------ | ------- | ----------------------------------------------------------------------- |
-| `raise_for_status` | `True`  | call `response.raise_for_status()` on every response                      |
+| `instrument`       | `False` | instrument the `httpx2` client with OpenTelemetry (needs the `opentelemetry` extra; ignored without it) |
 | `decode_options`   | `{}`    | options forwarded to pydantic when validating response bodies             |
 
-Set `raise_for_status=False` to inspect error responses yourself instead of
-getting an `httpx2.HTTPStatusError`:
+`instrument=True` calls `HTTPX2ClientInstrumentor.instrument_client` on the
+client you pass in, so only that client is traced.
 
-```python
-import httpx2
-
-from httpxic import APIClient
-
-
-def make_lenient_client(http: httpx2.Client) -> APIClient[httpx2.Client]:
-    return APIClient(http, raise_for_status=False)
-```
 
 ### Endpoint options
 
@@ -550,6 +543,21 @@ A `timeout` that is exceeded raises `httpx2.TimeoutException`. Client-wide
 defaults (`base_url`, `auth`, `headers`, `timeout`, ...) belong on the
 `httpx2.Client` itself.
 
+An error status code raises `httpx2.HTTPStatusError`. Pass
+`raise_for_status=False` to a decorator to inspect error responses of that
+endpoint yourself, typically with an `httpx2.Response` return type:
+
+```python
+import httpx2
+
+from httpxic import APIClient, ClientT, get
+
+
+class HealthClient(APIClient[ClientT]):
+    @get("/health", raise_for_status=False)
+    def health(self) -> httpx2.Response: ...
+```
+
 ## Exceptions
 
 | Exception                  | Raised when                                                                  |
@@ -557,7 +565,7 @@ defaults (`base_url`, `auth`, `headers`, `timeout`, ...) belong on the
 | `TypeError`                | invalid endpoint declaration, or bad arguments at call time                     |
 | `httpxic.HttpxicError`     | base class for every error raised by `httpxic` itself                           |
 | `httpxic.EmptyResponseError` | the response body is empty but the return type does not admit `None`          |
-| `httpx2.HTTPStatusError`    | error status code, unless `raise_for_status=False`                              |
+| `httpx2.HTTPStatusError`    | error status code, unless the endpoint sets `raise_for_status=False`            |
 | `httpx2.TimeoutException`   | a client-wide or per-endpoint `timeout` is exceeded                             |
 | `pydantic.ValidationError` | the response body does not match the declared return type                       |
 
@@ -569,7 +577,9 @@ than something to handle at runtime.
 ## Escape hatch
 
 Anything the decorators do not cover can be written by hand with `request()`
-and `stream()`. Both honour `raise_for_status` and follow the client mode:
+and `stream()`. Both pass straight through to `httpx2` without checking the
+status code - call `response.raise_for_status()` yourself - and follow the
+client mode:
 
 | Method                        | `httpx2.Client`                      | `httpx2.AsyncClient`                          |
 | ----------------------------- | ----------------------------------- | -------------------------------------------- |
@@ -595,6 +605,7 @@ class ManualClient(APIClient[httpx2.Client]):
         response = self.request(
             "GET", "/users/me", headers={"Authorization": f"Bearer {auth_token}"}
         )
+        response.raise_for_status()
         return User.model_validate_json(response.content)
 
     def tail_log(self) -> None:
@@ -619,7 +630,7 @@ and one client class written in the style above. It is configured with a JSON
 or YAML file:
 
 ```yaml
-# examples/config.yaml
+# examples/config.yaml (without the optional filters line)
 spec: https://petstore3.swagger.io/api/v3/openapi.json  # path or http(s) URL, required
 output: petstore                                         # package directory, required
 class_name: PetstoreClient                               # optional

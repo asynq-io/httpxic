@@ -9,7 +9,7 @@ import pytest
 from pydantic import BaseModel, ValidationError
 
 from httpxic import APIClient, ClientT, get
-from httpxic.decorators import Endpoint
+from httpxic.endpoints import Endpoint
 from tests.conftest import resolve
 
 if TYPE_CHECKING:
@@ -27,6 +27,12 @@ class ThingClient(APIClient[ClientT]):
     def get_thing(self, thing_id: int) -> Thing:
         """Fetch one thing."""
 
+    @get("/things/{thing_id}")
+    def get_raw(self, thing_id: int) -> httpx2.Response: ...
+
+    @get("/things/{thing_id}", raise_for_status=False)
+    def get_raw_unchecked(self, thing_id: int) -> httpx2.Response: ...
+
 
 async def read_stream(
     client: APIClient[httpx2.Client] | APIClient[httpx2.AsyncClient], url: str
@@ -41,25 +47,14 @@ async def read_stream(
     return response
 
 
-async def test_raise_for_status_false_returns_error_response(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
-) -> None:
-    respx_mock.get("/things").mock(return_value=httpx.Response(418))
-
-    response = await resolve(
-        APIClient(http, raise_for_status=False).request("GET", "/things")
-    )
-
-    assert response.status_code == 418
-
-
-async def test_raise_for_status_true_raises(
+async def test_request_returns_error_response_unchecked(
     respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
 ) -> None:
     respx_mock.get("/things").mock(return_value=httpx.Response(500))
 
-    with pytest.raises(httpx2.HTTPStatusError):
-        await resolve(APIClient(http).request("GET", "/things"))
+    response = await resolve(APIClient(http).request("GET", "/things"))
+
+    assert response.status_code == 500
 
 
 @pytest.mark.parametrize(
@@ -76,25 +71,12 @@ async def test_request_sends_the_given_method(
     assert response.status_code == 200
 
 
-async def test_stream_error_status_raises_with_the_body_read(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
-) -> None:
-    respx_mock.get("/things").mock(
-        return_value=httpx.Response(503, json={"detail": "overloaded"})
-    )
-
-    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
-        await read_stream(APIClient(http), "/things")
-
-    assert exc_info.value.response.json() == {"detail": "overloaded"}
-
-
-async def test_stream_yields_error_response_when_not_raising(
+async def test_stream_yields_error_response_unchecked(
     respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
 ) -> None:
     respx_mock.get("/things").mock(return_value=httpx.Response(503, text="busy"))
 
-    response = await read_stream(APIClient(http, raise_for_status=False), "/things")
+    response = await read_stream(APIClient(http), "/things")
 
     assert response.status_code == 503
     assert response.text == "busy"
@@ -108,6 +90,30 @@ async def test_stream_yields_successful_response(
     response = await read_stream(APIClient(http), "/things")
 
     assert response.text == "ok"
+
+
+async def test_endpoint_raises_on_error_status_by_default(
+    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+) -> None:
+    respx_mock.get("/things/1").mock(
+        return_value=httpx.Response(503, json={"detail": "overloaded"})
+    )
+
+    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
+        await resolve(ThingClient(http).get_raw(thing_id=1))
+
+    assert exc_info.value.response.json() == {"detail": "overloaded"}
+
+
+async def test_endpoint_returns_error_response_when_not_raising(
+    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+) -> None:
+    respx_mock.get("/things/1").mock(return_value=httpx.Response(503, text="busy"))
+
+    response = await resolve(ThingClient(http).get_raw_unchecked(thing_id=1))
+
+    assert response.status_code == 503
+    assert response.text == "busy"
 
 
 async def test_decode_options_are_passed_to_response_validation(

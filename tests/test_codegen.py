@@ -443,10 +443,14 @@ SCHEMAS = {
 @pytest.mark.parametrize(
     "config_file",
     [
-        "spec: openapi.json\noutput: out\n"
-        "model_options:\n  custom_file_header: '# custom header'\n",
-        '{"spec": "openapi.json", "output": "out",'
-        ' "model_options": {"custom_file_header": "# custom header"}}',
+        (
+            "spec: openapi.json\noutput: out\n"
+            "model_options:\n  custom_file_header: '# custom header'\n"
+        ),
+        (
+            '{"spec": "openapi.json", "output": "out",'
+            ' "model_options": {"custom_file_header": "# custom header"}}'
+        ),
     ],
 )
 def test_model_options_in_config_override_defaults(
@@ -657,8 +661,10 @@ def test_filters_can_be_disabled_in_config(tmp_path: Path) -> None:
     [
         (
             [query_param("created-at__gte")],
-            "class ListFilter(BaseFilter):\n"
-            '    created_at_gte: str | None = Field(default=None, alias="created-at__gte")\n',
+            (
+                "class ListFilter(BaseFilter):\n"
+                '    created_at_gte: str | None = Field(default=None, alias="created-at__gte")\n'
+            ),
         ),
         (
             [query_param("org-id__eq", required=True)],
@@ -670,8 +676,10 @@ def test_filters_can_be_disabled_in_config(tmp_path: Path) -> None:
         ),
         (
             [query_param("q"), query_param("query")],
-            "class ListFilter(SearchFilter):\n"
-            '    query_2: str | None = Field(default=None, alias="query")\n',
+            (
+                "class ListFilter(SearchFilter):\n"
+                '    query_2: str | None = Field(default=None, alias="query")\n'
+            ),
         ),
         (
             [query_param("cursor"), query_param("page_size")],

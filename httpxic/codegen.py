@@ -136,7 +136,7 @@ _RESERVED_MODELS = frozenset(
 )
 _RESERVED_METHODS = frozenset(
     {name for name in dir(APIClient) if not name.startswith("__")}
-    | {"decode_options", "http", "is_async", "raise_for_status"}
+    | {"decode_options", "http", "is_async"}
     | {name for name in _IMPORTS["httpxic"] if name.islower()}
 )
 

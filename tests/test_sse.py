@@ -47,6 +47,9 @@ class StreamClient(APIClient[ClientT]):
     @sse("/raw")
     def watch_raw(self) -> AsyncIterator[ServerSentEvent]: ...
 
+    @sse("/raw", raise_for_status=False)
+    def watch_raw_unchecked(self) -> AsyncIterator[ServerSentEvent]: ...
+
     @sse("/topics/{topic}")
     def watch_topic(
         self,
@@ -289,14 +292,13 @@ async def test_error_status_raises_with_the_body_available(
 
 
 async def test_error_status_is_streamed_when_not_raising(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient
 ) -> None:
     respx_mock.get("/raw").mock(
         return_value=sse_response("data: partial\n\n", status_code=503)
     )
 
-    client = StreamClient(http, raise_for_status=False)
-    events = await collect(client.watch_raw())
+    events = await collect(stream_client.watch_raw_unchecked())
 
     assert events == [ServerSentEvent(data="partial")]
 

@@ -9,7 +9,7 @@ from pydantic import BaseModel
 from typing_extensions import assert_type
 
 from httpxic import APIClient, ClientT, get, sse
-from httpxic.decorators import Endpoint
+from httpxic.endpoints import Endpoint
 
 
 class Item(BaseModel):
