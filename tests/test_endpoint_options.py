@@ -13,7 +13,6 @@ from tests.conftest import resolve
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    import httpx2
     import respx
 
 request_id: ContextVar[str] = ContextVar("request_id", default="none")
@@ -38,6 +37,12 @@ class OptionsClient(APIClient[ClientT]):
     @get("/traced", headers=tracing_headers, params=tenant_params)
     def traced(self) -> None: ...
 
+    @get("/empty", headers=dict, params=dict)
+    def empty_callables(
+        client: Any,  # noqa: N805
+        limit: Annotated[int, Header(alias="X-Limit")],
+    ) -> None: ...
+
     @get("/redirect", follow_redirects=True)
     def redirect(self) -> None: ...
 
@@ -56,7 +61,7 @@ class OptionsClient(APIClient[ClientT]):
 
 
 @pytest.fixture
-def options_client(http: httpx2.Client | httpx2.AsyncClient) -> OptionsClient[Any]:
+def options_client(http: Any) -> OptionsClient[Any]:
     return OptionsClient(http)
 
 
@@ -166,8 +171,23 @@ async def test_json_suffix_content_type_is_json_encoded(
 
 
 def test_unknown_request_option_is_rejected() -> None:
+    unknown_option: Any = {"content_type": "text/plain"}
+
     with pytest.raises(TypeError, match="unknown request option"):
 
         class BadClient(APIClient[ClientT]):
-            @get("/x", content_type="text/plain")
+            @get("/x", **unknown_option)
             def f(self) -> None: ...
+
+
+@pytest.mark.anyio
+async def test_empty_callable_options_and_int_headers_and_client_name(
+    options_client: OptionsClient[Any], respx_mock: respx.MockRouter
+) -> None:
+    route = respx_mock.get("/empty").respond(204)
+
+    await resolve(options_client.empty_callables(limit=5))
+
+    request = route.calls.last.request
+    assert request.headers["X-Limit"] == "5"
+    assert request.url.query == b""

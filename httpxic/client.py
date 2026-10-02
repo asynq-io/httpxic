@@ -27,9 +27,9 @@ ClientT = TypeVar("ClientT", httpx2.Client, httpx2.AsyncClient)
 class APIClient(Generic[ClientT]):
     """Base class for declarative, type-safe HTTP API clients.
 
-    Wraps a caller-owned ``httpx2.Client`` or ``httpx2.AsyncClient``; its type
-    decides whether endpoints are called synchronously or return coroutines.
-    The client is neither opened nor closed here.
+    Wraps a caller-owned ``httpx2`` client and never opens or closes it. The
+    client type decides whether endpoints are called synchronously
+    (``httpx2.Client``) or return coroutines (``httpx2.AsyncClient``).
     """
 
     def __init__(
@@ -39,11 +39,20 @@ class APIClient(Generic[ClientT]):
         instrument: bool = False,
         decode_options: DecodeOptions | None = None,
     ) -> None:
-        if instrument and instrument_client is not None:
+        if instrument:
+            if instrument_client is None:
+                msg = (
+                    "instrument=True requires the 'opentelemetry' extra: "
+                    "pip install 'httpxic[opentelemetry]'"
+                )
+                raise ImportError(msg)
             instrument_client(http_client)
         self.http: ClientT = http_client
-        self.is_async = isinstance(http_client, httpx2.AsyncClient)
         self.decode_options: DecodeOptions = decode_options or {}
+
+    @property
+    def is_async(self) -> bool:
+        return isinstance(self.http, httpx2.AsyncClient)
 
     @overload
     def request(

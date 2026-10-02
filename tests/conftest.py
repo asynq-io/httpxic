@@ -69,9 +69,7 @@ def respx_mock(base_url: str) -> Iterator[respx.MockRouter]:
 
 
 @pytest.fixture(params=["sync", "async"])
-async def http(
-    request: pytest.FixtureRequest, base_url: str
-) -> AsyncIterator[httpx2.Client | httpx2.AsyncClient]:
+async def http(request: pytest.FixtureRequest, base_url: str) -> AsyncIterator[Any]:
     if request.param == "sync":
         with httpx2.Client(base_url=base_url) as sync_http:
             yield sync_http
@@ -81,7 +79,7 @@ async def http(
 
 
 @pytest.fixture
-def client(http: httpx2.Client | httpx2.AsyncClient) -> DemoClient[Any]:
+def client(http: Any) -> DemoClient[Any]:
     return DemoClient(http)
 
 

@@ -29,6 +29,7 @@ Python **3.10+**. `httpx2` and `pydantic` v2 are installed as dependencies.
 uv add httpxic
 uv add 'httpxic[codegen]'         # `httpxic generate`, see below
 uv add 'httpxic[opentelemetry]'   # OpenTelemetry tracing, see `instrument`
+uv add 'httpxic[retries]'         # tenacity, see Retries
 ```
 
 ## Usage
@@ -39,7 +40,7 @@ from typing import Annotated
 import httpx2
 from pydantic import BaseModel
 
-from httpxic import APIClient, Query, delete, get, patch, post, put
+from httpxic import APIClient, ClientT, Query, delete, get, patch, post, put
 
 # valid annotations are:
 # Query, Path (optional), Header, Cookie, Body, Form, File
@@ -59,7 +60,7 @@ class UpdateUser(BaseModel):
     email: str | None = None
 
 
-class UserClient(APIClient):
+class UserClient(APIClient[ClientT]):
     @get("/users/{user_id}")
     def retrieve_user(self, user_id: int) -> User: ...
 
@@ -83,28 +84,28 @@ class UserClient(APIClient):
     def delete_user(self, user_id: int) -> None: ...
 
 
+async def list_all() -> list[User]:
+    async with httpx2.AsyncClient(base_url="https://example.com") as http:
+        return await UserClient(http).list_users()  # list[User]
+
+
 def main() -> None:
     with httpx2.Client(base_url="https://example.com") as http:
-        client = UserClient(http)
-        user = client.retrieve_user(1)  # User
+        user = UserClient(http).retrieve_user(1)  # User
         print(user)
-
-
-async def amain() -> None:
-    async with httpx2.AsyncClient(base_url="https://example.com") as http:
-        client = UserClient(http)
-        users = await client.list_users()  # list[User]
-        print(users)
 ```
 
-The `httpx2` client you pass in decides the mode: with an `httpx2.Client` every
-endpoint returns its result directly, with an `httpx2.AsyncClient` it returns a
-coroutine to `await`. Declare endpoints with a plain `def` either way; an
-`async def` endpoint raises `TypeError` at class-definition time. Declare
-subclasses as `APIClient[ClientT]` so type checkers infer the right return type
-for each mode.
+The client mode is the type of the `httpx2` client you pass in: with an
+`httpx2.Client` every endpoint returns its result directly, with an
+`httpx2.AsyncClient` it returns a coroutine to `await`. Declare endpoints with
+a plain `def` either way; an `async def` endpoint raises `TypeError` at
+class-definition time. Declare subclasses as `APIClient[ClientT]` so type
+checkers infer the right return type for each mode.
 
-`APIClient` never opens or closes the `httpx2` client - you own its lifecycle.
+The `httpx2` client is always caller-owned: `APIClient` never opens or closes
+it. To share one connection pool in a web app, open a single
+`httpx2.AsyncClient` in the app's `lifespan` and build `UserClient(http)` from
+it.
 
 Every endpoint method **must** have a return annotation; use `-> None` for
 endpoints whose response body you discard. A missing annotation raises
@@ -126,7 +127,7 @@ with `Annotated[<type>, <marker>()]`, or rely on the defaults below.
 | `Cookie()` | request cookie                                       | yes               |
 | `Path()`   | `{placeholder}` in the path, percent-encoded         | no                |
 | `Body()`   | request body, JSON unless `Content-Type` says otherwise | no             |
-| `Form()`   | one field of an `x-www-form-urlencoded` body         | no                |
+| `Form()`   | one field, or a model's fields, of an `x-www-form-urlencoded` body | no |
 | `File()`   | one part of a `multipart/form-data` body             | no                |
 
 Only `Query()`, `Header()` and `Cookie()` accept `alias=`; the other markers
@@ -192,47 +193,129 @@ def show_none(client: SearchClient[httpx2.Client]) -> None:
     client.search(q="ada")  # GET /users?q=ada
 ```
 
-### Filters
+### Model query parameters
 
 A pydantic model passed as a `Query()` parameter is expanded into one query
 parameter per field, by alias, with `None` fields dropped and lists/sets sent as
 repeated parameters. On `GET`/`DELETE`/`HEAD`/`OPTIONS` an unannotated model
 parameter is a query parameter already; on `POST`/`PUT`/`PATCH` it stays the
-JSON body. `httpxic.filters` mirrors the query filters of
-[fastapi-views](https://github.com/asynq-io/fastapi-views) (`Filter`,
-`PaginationFilter`, `OffsetLimitFilter`, `CursorPaginationFilter`,
-`OrderingFilter`, `SearchFilter`, `FieldsFilter`, `IncludeFilter`); all their
-fields default to `None`, so the server defaults apply until you set them:
+JSON body.
 
 ```python
 from typing import Annotated
 
 import httpx2
+from pydantic import BaseModel
 
 from httpxic import APIClient, ClientT, Query, get
-from httpxic.filters import Filter
 
 
-class UserFilter(Filter):
+class UserQuery(BaseModel):
     id__in: list[int] | None = None
-    name: str | None = None
+    page: int | None = None
 
 
 class UserClient(APIClient[ClientT]):
     @get("/users")
     def list_users(
-        self, filters: Annotated[UserFilter | None, Query()] = None
+        self,
+        query: Annotated[UserQuery, Query()],
+        page_size: Annotated[int | None, Query()] = None,
     ) -> list[dict]: ...
 
 
-def show_filters(client: UserClient[httpx2.Client]) -> None:
-    # GET /users?q=ada&sort=-id&page=2&id__in=1&id__in=2
-    client.list_users(UserFilter(page=2, sort=["-id"], q="ada", id__in=[1, 2]))
+def show_query(client: UserClient[httpx2.Client]) -> None:
+    # GET /users?id__in=1&id__in=2&page=2
+    client.list_users(UserQuery(page=2, id__in=[1, 2]))
 ```
 
 Parameters declared next to the model win over its fields on name clashes.
-`httpxic.filters.to_params(model)` returns the same mapping, e.g. for
-`EndpointOptions(params=...)`.
+
+### Pagination
+
+`@paginated` declares a `GET` whose response is one page of many. The
+`next_request` function receives each parsed page and returns the `params`
+and/or `headers` for the next page's request (merged over the previous
+request's, so every other argument is re-sent), or `None` when there are no
+more pages. On an `httpx2.Client` the method returns an `Iterator` of pages, on
+an `httpx2.AsyncClient` an `AsyncIterator`, and each page is requested only
+when iteration reaches it. Error responses always raise.
+
+```python
+import httpx2
+from pydantic import BaseModel
+
+from httpxic import APIClient, ClientT, NextRequest, paginated
+
+
+class UsersPage(BaseModel):
+    data: list[User]
+    next_cursor: str | None
+
+
+def next_users(page: UsersPage) -> NextRequest | None:
+    if page.next_cursor is None:
+        return None
+    return {"params": {"cursor": page.next_cursor}}
+
+
+class UserClient(APIClient[ClientT]):
+    @paginated("/users", next_request=next_users)
+    def list_users(self, limit: int = 100) -> UsersPage: ...
+
+
+def show_users(client: UserClient[httpx2.Client]) -> None:
+    for page in client.list_users():
+        for user in page.data:
+            print(user)
+
+
+async def show_users_async(client: UserClient[httpx2.AsyncClient]) -> None:
+    async for page in client.list_users():
+        for user in page.data:
+            print(user)
+```
+
+### Retries
+
+Pass a retry decorator as `retry=` to `@get`, `@post`, `@put`, `@patch`,
+`@delete`, `@head`, `@options` or `@paginated`. It wraps sending the prepared
+request and parsing its response, so error statuses raised by
+`raise_for_status` are retriable too. `@paginated` retries every page on its
+own and never refetches pages it already yielded. `@sse` takes no `retry`,
+because retrying a stream that already produced events would replay them.
+
+```python
+import httpx2
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+
+from httpxic import APIClient, ClientT, get
+
+_retry = retry(
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(),
+    retry=retry_if_exception_type(httpx2.TransportError),
+)
+
+
+class UserClient(APIClient[ClientT]):
+    @get("/users/{user_id}", retry=_retry)
+    def get_user(self, user_id: int) -> User: ...
+```
+
+`retry` is any `Callable` → `Callable` decorator (`httpxic.RetryDecorator`), so
+`stamina`, `backoff` or a hand-written one work too. httpxic applies it to a
+sync function and to an `async def` one, and uses whichever matches the client.
+
+- Don't stack `@tenacity.retry` over `@get(...)`. tenacity decides between sync
+  and async retrying at decoration time, and an endpoint method is a plain
+  `def`. On an `httpx2.AsyncClient` the call would return its coroutine without
+  raising, and the request would never be retried.
+- The request is prepared once, so every attempt sends the same URL, headers and
+  body. Callable `headers`/`params` options are not re-evaluated, and `File()`
+  streams read by the first attempt are not rewound.
+- A bare `tenacity.retry()` retries every exception forever. Always set `stop=`,
+  and set a `retry=` predicate that limits which errors are retried.
 
 ### Forms and file uploads
 
@@ -268,6 +351,34 @@ class UploadClient(APIClient[ClientT]):
 `login()` sends `username=...&password=...` as
 `application/x-www-form-urlencoded`; `upload()` sends one `multipart/form-data`
 request containing the `title` field plus the `document` and `thumbnail` parts.
+
+httpx2 only switches to multipart when there is at least one file, so `Form()`
+fields alone are form-encoded. To send them as `multipart/form-data`, declare
+the content type on the endpoint; httpxic drops the boundary-less header so
+httpx2 can set its own:
+
+```python
+class NoteClient(APIClient[ClientT]):
+    @post("/notes", headers={"Content-Type": "multipart/form-data"})
+    def create(self, title: Annotated[str, Form()]) -> dict: ...
+```
+
+A pydantic model can stand in for the individual fields. Its fields are sent by
+alias with `None` fields dropped, like a `Query()` model:
+
+```python
+from pydantic import BaseModel
+
+
+class LoginModel(BaseModel):
+    username: str
+    password: str
+
+
+class AuthClient(APIClient[ClientT]):
+    @post("/login")
+    def login(self, data: Annotated[LoginModel, Form()]) -> dict: ...
+```
 
 ### Body content type
 
@@ -493,13 +604,14 @@ model.
 
 ## Client options
 
-`APIClient` takes the `httpx2.Client` or `httpx2.AsyncClient` to send requests
-with, configured however you like (`base_url`, `auth`, `headers`, `timeout`,
-`transport`, ...), plus these keyword options:
+`APIClient(http_client, *, instrument=False, decode_options=None)` wraps a
+ready `httpx2.Client` or `httpx2.AsyncClient`; configure `base_url`, `auth`,
+`headers`, `timeout`, `transport`, ... on that client. `APIClient` also takes
+these keyword options:
 
 | Option             | Default | Meaning                                                                 |
 | ------------------ | ------- | ----------------------------------------------------------------------- |
-| `instrument`       | `False` | instrument the `httpx2` client with OpenTelemetry (needs the `opentelemetry` extra; ignored without it) |
+| `instrument`       | `False` | instrument the `httpx2` client with OpenTelemetry (needs the `opentelemetry` extra; raises `ImportError` without it) |
 | `decode_options`   | `{}`    | options forwarded to pydantic when validating response bodies             |
 
 `instrument=True` calls `HTTPX2ClientInstrumentor.instrument_client` on the
@@ -630,11 +742,10 @@ and one client class written in the style above. It is configured with a JSON
 or YAML file:
 
 ```yaml
-# examples/config.yaml (without the optional filters line)
+# examples/config.yaml
 spec: https://petstore3.swagger.io/api/v3/openapi.json  # path or http(s) URL, required
 output: petstore                                         # package directory, required
 class_name: PetstoreClient                               # optional
-filters: true                                            # optional, default true
 model_options:                                           # optional
   snake_case_field: true
 ```
@@ -645,7 +756,7 @@ uv run httpxic generate --config examples/config.yaml
 ```
 
 Relative `spec` and `output` paths are resolved against the config file's
-directory; unknown keys are rejected. Besides `class_name`, `filters` and
+directory; unknown keys are rejected. Besides `class_name` and
 `model_options`, the config accepts `base_model` (see below).
 
 The run above produces [`examples/petstore/`](examples/petstore/); an excerpt
@@ -724,7 +835,8 @@ schemas become named models (`{Operation}Request`, `{Operation}Response`,
 * JSON request bodies become a `body` parameter; form and multipart bodies
   become one `Form()` / `File()` parameter per property; any other media type
   (e.g. `application/octet-stream`) becomes a raw `body: bytes`, with the media
-  type set via the decorator's `headers={"Content-Type": ...}`. Request bodies
+  type set via the decorator's `headers={"Content-Type": ...}` (also emitted for
+  `multipart/form-data`, so text-only multipart bodies stay multipart). Request bodies
   are always required.
 * The first `2xx` response picks the return type: its JSON schema, `None` when
   it has no content, `httpx2.Response` for other media types. `text/event-stream`
@@ -752,24 +864,6 @@ schemas become named models (`{Operation}Request`, `{Operation}Response`,
   `class BaseSchema(BaseModel): model_config = {"use_enum_values": True, "populate_by_name": True}`.
   Options that rename models (e.g. `class_name_prefix`) make generation fail,
   since the client could no longer find them.
-* With `filters: true` (the default), query parameters shaped like
-  [fastapi-views](https://github.com/asynq-io/fastapi-views) filters become one
-  `{Operation}Filter` class per operation, passed as a single
-  `filters: Annotated[ListUsersFilter | None, Query()] = None` parameter. An
-  operation qualifies when its optional query parameters match a mixin
-  (`page`+`page_size`, `cursor`+`page_size`, `offset`+`limit`, `sort`, `q`,
-  `fields`, `include`) or any query parameter name contains a `__` lookup; the
-  class inherits the matched mixins (all of them collapse into `Filter`, none
-  into `BaseFilter`) and declares the remaining query parameters as fields.
-  Other operations keep raw parameters. Set `filters: false` to always generate
-  raw parameters:
-
-  ```python
-  class ListUsersFilter(Filter):
-      id__in: list[int] | None = None
-      status: Status | None = None
-  ```
-
 * Operations that httpxic cannot express (e.g. request bodies on `GET`,
   `deepObject` or object-valued query parameters, form fields that are not
   valid Python names, external `$ref`s) are skipped with a warning and a

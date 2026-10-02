@@ -2,18 +2,18 @@ from __future__ import annotations
 
 import ast
 import importlib
+import inspect
 import json
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import parse_qs
 
 import httpx2
 import pytest
 
 from httpxic import ServerSentEvent
-from httpxic.codegen import _literal, generate, main
-from httpxic.filters import Filter, OffsetLimitFilter
+from httpxic.codegen import _check_locations, _literal, _Unsupported, generate, main
 from tests.conftest import collect, resolve
 
 if TYPE_CHECKING:
@@ -27,8 +27,6 @@ pytest.importorskip("datamodel_code_generator")
 pytestmark = pytest.mark.timeout(30)
 
 FIXTURE = Path(__file__).parent / "fixtures" / "petstore.yaml"
-FILTERS_FIXTURE = Path(__file__).parent / "fixtures" / "filters.json"
-FILTERS_PACKAGE = "filters_client"
 PACKAGE = "petstore_client"
 PET = {"id": 7, "name": "Rex"}
 
@@ -45,13 +43,13 @@ def generated(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ModuleType]:
 
 
 @pytest.fixture
-def pets(generated: ModuleType, http: httpx2.Client | httpx2.AsyncClient) -> Any:
+def pets(generated: ModuleType, http: Any) -> Any:
     return generated.PetStoreClient(http)
 
 
 @pytest.fixture
 def client_source(generated: ModuleType) -> str:
-    return Path(generated.__file__).with_name("client.py").read_text()
+    return Path(inspect.getfile(generated)).with_name("client.py").read_text()
 
 
 def write_spec(tmp_path: Path, **overrides: Any) -> Path:
@@ -327,8 +325,11 @@ def test_untrusted_path_cannot_inject_code(
     )
 
     tree = ast.parse(source)
-    decorator = tree.body[-1].body[0].decorator_list[0]
-    assert decorator.args[0].value == "/x'); import os; ('{id}"
+    client_class = cast("ast.ClassDef", tree.body[-1])
+    decorator = cast(
+        "ast.Call", cast("ast.FunctionDef", client_class.body[0]).decorator_list[0]
+    )
+    assert cast("ast.Constant", decorator.args[0]).value == "/x'); import os; ('{id}"
     assert not [n for n in ast.walk(tree) if isinstance(n, ast.Import)]
     assert "skipped 't\\nimport os'" in capsys.readouterr().err
 
@@ -539,7 +540,6 @@ def test_config_must_be_a_mapping(tmp_path: Path) -> None:
             {"spec": "x", "output": "o", "model_options": ["a"]},
             "model_options must be a mapping",
         ),
-        ({"spec": "x", "output": "o", "filters": "yes"}, "filters must be a boolean"),
     ],
 )
 def test_invalid_config_is_rejected(
@@ -553,7 +553,7 @@ def test_invalid_config_is_rejected(
 
 
 def test_generated_files_share_the_httpxic_header(generated: ModuleType) -> None:
-    package = Path(generated.__file__).parent
+    package = Path(inspect.getfile(generated)).parent
 
     for name in ("client.py", "models.py"):
         header = (package / name).read_text().splitlines()[0]
@@ -566,21 +566,7 @@ def test_multi_name_imports_are_wrapped_one_per_line(client_source: str) -> None
     assert "from .models import (\n    Field2,\n    ListPetsStatus,\n" in client_source
 
 
-@pytest.fixture(scope="module")
-def filters_generated(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[ModuleType]:
-    root = tmp_path_factory.mktemp("filters")
-    config = write_config(root, spec=str(FILTERS_FIXTURE), output=FILTERS_PACKAGE)
-    main(["generate", "--config", str(config)])
-    with pytest.MonkeyPatch.context() as patch:
-        patch.syspath_prepend(str(root))
-        yield importlib.import_module(FILTERS_PACKAGE)
-    for name in [m for m in sys.modules if m.split(".")[0] == FILTERS_PACKAGE]:
-        del sys.modules[name]
-
-
-def filter_source(tmp_path: Path, *params: dict[str, Any]) -> str:
+def query_source(tmp_path: Path, *params: dict[str, Any]) -> str:
     return generate_source(
         tmp_path,
         paths={
@@ -604,86 +590,19 @@ def query_param(name: str, *, required: bool = False) -> dict[str, Any]:
     }
 
 
-@pytest.mark.anyio
-async def test_fastapi_views_filter_is_generated_as_filter_class(
-    filters_generated: ModuleType,
-    http: httpx2.Client | httpx2.AsyncClient,
-    respx_mock: respx.MockRouter,
-) -> None:
-    from filters_client import client, models  # noqa: PLC0415
-
-    route = respx_mock.get("/users").respond(json=[{"id": 1, "name": "ada"}])
-    filters = client.ListUsersFilter(
-        q="ada", sort=["-id"], page=2, id__in=[1, 2], status=models.Status.active
-    )
-
-    users = await resolve(
-        filters_generated.FiltersClient(http).list_users(filters=filters)
-    )
-
-    assert issubclass(client.ListUsersFilter, Filter)
-    assert issubclass(client.ListPostsFilter, OffsetLimitFilter)
-    assert users == [models.User(id=1, name="ada")]
-    assert parse_qs(route.calls.last.request.url.query.decode()) == {
-        "q": ["ada"],
-        "sort": ["-id"],
-        "page": ["2"],
-        "id__in": ["1", "2"],
-        "status": ["active"],
-    }
-
-
-@pytest.mark.anyio
-async def test_operation_without_filter_params_keeps_raw_params(
-    filters_generated: ModuleType,
-    http: httpx2.Client | httpx2.AsyncClient,
-    respx_mock: respx.MockRouter,
-) -> None:
-    route = respx_mock.get("/ping").respond(json={})
-
-    await resolve(filters_generated.FiltersClient(http).ping(verbose=True))
-
-    assert route.calls.last.request.url.query == b"verbose=true"
-
-
-def test_filters_can_be_disabled_in_config(tmp_path: Path) -> None:
-    spec = json.loads(FILTERS_FIXTURE.read_text())
-
-    source = generate_source(tmp_path, {"filters": False}, **spec)
-
-    assert "httpxic.filters" not in source
-    assert 'id_in: Annotated[list[int] | None, Query(alias="id__in")] = None' in source
-    assert "sort: Annotated[list[str] | None, Query()] = None" in source
-
-
 @pytest.mark.parametrize(
     ("params", "expected"),
     [
         (
+            [query_param("page"), query_param("sort")],
+            (
+                "page: Annotated[str | None, Query()] = None, "
+                "sort: Annotated[str | None, Query()] = None) -> Response"
+            ),
+        ),
+        (
             [query_param("created-at__gte")],
-            (
-                "class ListFilter(BaseFilter):\n"
-                '    created_at_gte: str | None = Field(default=None, alias="created-at__gte")\n'
-            ),
-        ),
-        (
-            [query_param("org-id__eq", required=True)],
-            'org_id_eq: str | None = Field(alias="org-id__eq")\n',
-        ),
-        (
-            [query_param("tenant__eq", required=True)],
-            "filters: Annotated[ListFilter, Query()]) -> Response",
-        ),
-        (
-            [query_param("q"), query_param("query")],
-            (
-                "class ListFilter(SearchFilter):\n"
-                '    query_2: str | None = Field(default=None, alias="query")\n'
-            ),
-        ),
-        (
-            [query_param("cursor"), query_param("page_size")],
-            "class ListFilter(CursorPaginationFilter):\n    pass\n",
+            'created_at_gte: Annotated[str | None, Query(alias="created-at__gte")] = None',
         ),
         (
             [query_param("q", required=True)],
@@ -691,16 +610,61 @@ def test_filters_can_be_disabled_in_config(tmp_path: Path) -> None:
         ),
     ],
 )
-def test_filter_class_detection(
+def test_query_params_are_raw_keyword_params(
     tmp_path: Path, params: list[dict[str, Any]], expected: str
 ) -> None:
-    assert expected in filter_source(tmp_path, *params)
+    source = query_source(tmp_path, *params)
+
+    assert expected in source
+    assert "Filter" not in source
+
+
+@pytest.mark.parametrize(
+    ("media_type", "decorator"),
+    [
+        (
+            "multipart/form-data",
+            '@post("/notes", headers={"Content-Type": "multipart/form-data"})',
+        ),
+        ("application/x-www-form-urlencoded", '@post("/notes")\n'),
+    ],
+)
+def test_form_body_declares_multipart_content_type(
+    tmp_path: Path, media_type: str, decorator: str
+) -> None:
+    schema = {"type": "object", "properties": {"title": {"type": "string"}}}
+    operation = {
+        "operationId": "createNote",
+        "requestBody": {"content": {media_type: {"schema": schema}}},
+        "responses": {},
+    }
+
+    source = generate_source(tmp_path, paths={"/notes": {"post": operation}})
+
+    assert decorator in source
 
 
 def test_nullable_union_query_param_is_skipped(tmp_path: Path) -> None:
     param = query_param("x")
     param["schema"]["anyOf"].append({"type": "integer"})
 
-    source = filter_source(tmp_path, param)
+    source = query_source(tmp_path, param)
 
     assert "# skipped \"list\": non-scalar parameter 'x'" in source
+
+
+@pytest.mark.parametrize(
+    "param",
+    [
+        {"name": "ids", "in": "query", "style": "pipeDelimited"},
+        {
+            "name": "ids",
+            "in": "query",
+            "explode": False,
+            "schema": {"type": "array", "items": {"type": "integer"}},
+        },
+    ],
+)
+def test_collapsed_array_query_params_are_unsupported(param: dict[str, Any]) -> None:
+    with pytest.raises(_Unsupported):
+        _check_locations([param])

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypedDict
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Mapping
 
     from httpx2._client import UseClientDefault
     from httpx2._types import (
@@ -18,6 +19,9 @@ if TYPE_CHECKING:
     )
     from pydantic.config import ExtraValues
     from pydantic.main import IncEx
+
+
+RetryDecorator: TypeAlias = Callable[[Callable[..., Any]], Callable[..., Any]]
 
 
 class RequestOptions(TypedDict, total=False):
@@ -51,6 +55,16 @@ class EndpointOptions(TypedDict, total=False):
     follow_redirects: bool
     timeout: TimeoutTypes
     extensions: RequestExtensions | None
+
+
+class NextRequest(TypedDict, total=False):
+    """What a ``@paginated`` endpoint changes for the request of the next page.
+
+    ``params`` and ``headers`` are merged over those of the previous request.
+    """
+
+    params: Mapping[str, Any]
+    headers: Mapping[str, str]
 
 
 class DecodeOptions(TypedDict, total=False):

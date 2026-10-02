@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import httpx2
@@ -15,7 +15,7 @@ pytestmark = pytest.mark.anyio
 
 
 async def test_retrieve_user_parses_path_and_response(
-    client: DemoClient, respx_mock: respx.MockRouter
+    client: DemoClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/users/42").mock(
         return_value=httpx.Response(200, json={"id": 42, "email": "a@b.com"})
@@ -28,18 +28,18 @@ async def test_retrieve_user_parses_path_and_response(
 
 
 async def test_path_parameter_is_required(
-    client: DemoClient, respx_mock: respx.MockRouter
+    client: DemoClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.get("/users/1").mock(
         return_value=httpx.Response(200, json={"id": 1, "email": "x@y.com"})
     )
 
     with pytest.raises(TypeError):
-        await resolve(client.retrieve_user())  # type: ignore[call-arg]
+        await resolve(client.retrieve_user())
 
 
 async def test_base_url_is_applied(
-    client: DemoClient, respx_mock: respx.MockRouter, base_url: str
+    client: DemoClient[Any], respx_mock: respx.MockRouter, base_url: str
 ) -> None:
     route = respx_mock.get("/users/1").mock(
         return_value=httpx.Response(200, json={"id": 1, "email": "x@y.com"})
@@ -51,7 +51,7 @@ async def test_base_url_is_applied(
 
 
 async def test_raise_for_status_on_error(
-    client: DemoClient, respx_mock: respx.MockRouter
+    client: DemoClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.get("/users/404").mock(return_value=httpx.Response(404))
 

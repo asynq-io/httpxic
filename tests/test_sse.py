@@ -10,7 +10,7 @@ from collections.abc import (
     Iterator,
 )
 from contextlib import aclosing, closing
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import httpx
 import httpx2
@@ -107,12 +107,12 @@ def sse_response(*chunks: str, status_code: int = 200) -> httpx.Response:
 
 
 @pytest.fixture
-def stream_client(http: httpx2.Client | httpx2.AsyncClient) -> StreamClient[Any]:
+def stream_client(http: Any) -> StreamClient[Any]:
     return StreamClient(http)
 
 
 async def test_events_are_validated_into_the_declared_model(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     respx_mock.get("/events").mock(
         return_value=sse_response(
@@ -128,7 +128,7 @@ async def test_events_are_validated_into_the_declared_model(
 
 
 async def test_events_split_across_chunks_are_reassembled(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     respx_mock.get("/events").mock(
         return_value=sse_response('data: {"n', '": 1}\n', "\ndata", ': {"n": 2}\n\n')
@@ -142,7 +142,7 @@ async def test_events_split_across_chunks_are_reassembled(
 
 @pytest.mark.parametrize("separator", ["\n", "\r\n", "\r"])
 async def test_every_sse_line_ending_is_accepted(
-    respx_mock: respx.MockRouter, stream_client: StreamClient, separator: str
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any], separator: str
 ) -> None:
     payload = separator.join(['data: {"n": 1}', "", 'data: {"n": 2}', "", ""])
     respx_mock.get("/events").mock(return_value=sse_response(payload))
@@ -154,7 +154,7 @@ async def test_every_sse_line_ending_is_accepted(
 
 
 async def test_server_sent_event_return_type_yields_raw_events(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     respx_mock.get("/raw").mock(
         return_value=sse_response(
@@ -172,7 +172,7 @@ async def test_server_sent_event_return_type_yields_raw_events(
 
 
 async def test_comments_blank_data_and_unterminated_blocks(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     respx_mock.get("/raw").mock(
         return_value=sse_response(
@@ -190,7 +190,7 @@ async def test_comments_blank_data_and_unterminated_blocks(
 
 
 async def test_malformed_field_values_are_ignored(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     respx_mock.get("/raw").mock(
         return_value=sse_response(
@@ -202,7 +202,7 @@ async def test_malformed_field_values_are_ignored(
 
 
 async def test_sse_requests_advertise_the_event_stream_media_type(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     route = respx_mock.get("/events").mock(return_value=sse_response())
 
@@ -214,7 +214,7 @@ async def test_sse_requests_advertise_the_event_stream_media_type(
 
 
 async def test_explicit_accept_header_wins_over_the_default(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     route = respx_mock.get("/negotiated").mock(return_value=sse_response())
 
@@ -224,7 +224,7 @@ async def test_explicit_accept_header_wins_over_the_default(
 
 
 async def test_lowercase_accept_alias_replaces_the_default(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     route = respx_mock.get("/negotiated").mock(return_value=sse_response())
 
@@ -234,7 +234,7 @@ async def test_lowercase_accept_alias_replaces_the_default(
 
 
 async def test_path_and_query_parameters_are_sent(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     route = respx_mock.get("/topics/news").mock(return_value=sse_response())
 
@@ -244,7 +244,7 @@ async def test_path_and_query_parameters_are_sent(
 
 
 async def test_post_streams_send_their_body(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     route = respx_mock.post("/chat").mock(
         return_value=sse_response('data: {"n": 2}\n\n')
@@ -258,7 +258,7 @@ async def test_post_streams_send_their_body(
 
 
 async def test_timeout_override_is_forwarded(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     route = respx_mock.get("/forever").mock(return_value=sse_response())
 
@@ -268,7 +268,7 @@ async def test_timeout_override_is_forwarded(
 
 
 async def test_event_data_validation_error_propagates(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     respx_mock.get("/events").mock(
         return_value=sse_response('data: {"n": "not-an-int"}\n\n')
@@ -279,7 +279,7 @@ async def test_event_data_validation_error_propagates(
 
 
 async def test_error_status_raises_with_the_body_available(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     respx_mock.get("/events").mock(
         return_value=httpx.Response(503, json={"detail": "overloaded"})
@@ -292,7 +292,7 @@ async def test_error_status_raises_with_the_body_available(
 
 
 async def test_error_status_is_streamed_when_not_raising(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     respx_mock.get("/raw").mock(
         return_value=sse_response("data: partial\n\n", status_code=503)
@@ -304,7 +304,7 @@ async def test_error_status_is_streamed_when_not_raising(
 
 
 async def test_decode_options_apply_to_events(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     respx_mock.get("/events").mock(return_value=sse_response('data: {"n": "1"}\n\n'))
 
@@ -314,12 +314,13 @@ async def test_decode_options_apply_to_events(
 
 
 async def test_stream_escape_hatch_decodes_events_by_hand(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     respx_mock.get("/raw").mock(return_value=sse_response("data: manual\n\n"))
 
     if isinstance(stream_client.http, httpx2.AsyncClient):
-        async with stream_client.stream("GET", "/raw") as response:
+        async_client = cast("StreamClient[httpx2.AsyncClient]", stream_client)
+        async with async_client.stream("GET", "/raw") as response:
             events = [event async for event in EventSource(response)]
     else:
         with stream_client.stream("GET", "/raw") as response:
@@ -329,7 +330,7 @@ async def test_stream_escape_hatch_decodes_events_by_hand(
 
 
 async def test_leaving_the_stream_early_releases_the_connection(
-    respx_mock: respx.MockRouter, stream_client: StreamClient
+    respx_mock: respx.MockRouter, stream_client: StreamClient[Any]
 ) -> None:
     stream = ChunkStream('data: {"n": 1}\n\n', 'data: {"n": 2}\n\n')
     respx_mock.get("/events").mock(
@@ -339,7 +340,7 @@ async def test_leaving_the_stream_early_releases_the_connection(
     )
 
     events = stream_client.watch()
-    if isinstance(events, AsyncIterator):
+    if isinstance(events, AsyncGenerator):
         async with aclosing(events):
             assert await anext(events) == Chunk(n=1)
     else:
@@ -361,8 +362,8 @@ async def test_leaving_the_stream_early_releases_the_connection(
         Annotated[AsyncIterator[Chunk], "documented"],
     ],
 )
-def test_every_iterator_return_annotation_is_accepted(annotation) -> None:
-    def watch(self) -> None: ...
+def test_every_iterator_return_annotation_is_accepted(annotation: Any) -> None:
+    def watch(self: Any) -> None: ...
 
     watch.__annotations__["return"] = annotation
     decorate: Any = sse("/events")
@@ -374,8 +375,8 @@ def test_every_iterator_return_annotation_is_accepted(annotation) -> None:
     "annotation",
     [Chunk, list[Chunk], AsyncIterator, AsyncIterator[None], httpx2.Response],
 )
-def test_non_iterator_return_annotation_raises(annotation) -> None:
-    def watch(self) -> None: ...
+def test_non_iterator_return_annotation_raises(annotation: Any) -> None:
+    def watch(self: Any) -> None: ...
 
     watch.__annotations__["return"] = annotation
     decorate: Any = sse("/events")
@@ -389,7 +390,7 @@ def test_missing_return_annotation_raises() -> None:
 
         class BadClient(APIClient[ClientT]):
             @sse("/events")
-            def watch(self): ...
+            def watch(self): ...  # type: ignore[no-untyped-def]
 
 
 def test_body_parameter_on_a_get_stream_raises() -> None:

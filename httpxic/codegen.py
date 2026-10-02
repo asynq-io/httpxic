@@ -13,10 +13,20 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote
 
 import httpx2
-from datamodel_code_generator import InputFileType
-from datamodel_code_generator import generate as generate_models
-from jinja2 import Environment, FileSystemLoader, StrictUndefined, select_autoescape
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
+
+try:
+    from datamodel_code_generator import InputFileType
+    from datamodel_code_generator import generate as generate_models
+    from jinja2 import (
+        Environment,
+        FileSystemLoader,
+        StrictUndefined,
+        select_autoescape,
+    )
+except ModuleNotFoundError as exc:  # the entry point imports this module first
+    msg = f"httpxic generate needs the codegen extra: pip install 'httpxic[codegen]' ({exc})"
+    raise SystemExit(msg) from exc
 
 from .client import APIClient
 
@@ -67,9 +77,10 @@ _MODEL_DEFAULTS: Mapping[str, Any] = {
 }
 _MODEL_RESERVED = frozenset({"input_file_type", "output"})
 _CONFIG_KEYS = frozenset(
-    {"spec", "output", "class_name", "base_model", "model_options", "filters"}
+    {"spec", "output", "class_name", "base_model", "model_options"}
 )
 _REQUIRED_CONFIG_KEYS = ("spec", "output")
+_UNSUPPORTED_STYLES = frozenset({"deepObject", "pipeDelimited", "spaceDelimited"})
 _URL_PREFIXES = ("http://", "https://")
 _IMPORTS = {
     "collections.abc": ("Iterator",),
@@ -94,40 +105,8 @@ _IMPORTS = {
         "put",
         "sse",
     ),
-    "httpxic.filters": (
-        "BaseFilter",
-        "CursorPaginationFilter",
-        "FieldsFilter",
-        "Filter",
-        "IncludeFilter",
-        "OffsetLimitFilter",
-        "OrderingFilter",
-        "PaginationFilter",
-        "SearchFilter",
-    ),
-    "pydantic": ("Field",),
 }
 _STDLIB = frozenset({"collections.abc", "typing"})
-_PAGINATION_MIXINS = (
-    ("PaginationFilter", frozenset({"page", "page_size"})),
-    ("CursorPaginationFilter", frozenset({"cursor", "page_size"})),
-    ("OffsetLimitFilter", frozenset({"offset", "limit"})),
-)
-_MIXINS = (
-    ("OrderingFilter", frozenset({"sort"})),
-    ("SearchFilter", frozenset({"q"})),
-    ("FieldsFilter", frozenset({"fields"})),
-    ("IncludeFilter", frozenset({"include"})),
-)
-_FILTER_BASES = [
-    "PaginationFilter",
-    "OrderingFilter",
-    "SearchFilter",
-    "FieldsFilter",
-    "IncludeFilter",
-]
-_MIXIN_FIELDS = {"q": "query"}
-_RESERVED_FIELDS = frozenset(dir(BaseModel))
 _NULL_SCHEMA: Mapping[str, Any] = {"type": "null"}
 _RESERVED_MODELS = frozenset(
     {name for names in _IMPORTS.values() for name in names}
@@ -217,26 +196,22 @@ def _nullable(schema: Mapping[str, Any]) -> tuple[Mapping[str, Any], bool]:
     return schema, False
 
 
-def _filter_bases(optional: set[str]) -> tuple[list[str], set[str]]:
-    """Pick the ``httpxic.filters`` mixins whose parameters are all present."""
-    pagination = next(
-        ((name, wires) for name, wires in _PAGINATION_MIXINS if wires <= optional),
-        None,
+def _is_collapsed_array(param: Mapping[str, Any]) -> bool:
+    """A query array sent as one delimited value; httpx2 repeats the parameter."""
+    return (
+        param["in"] == "query"
+        and param.get("explode") is False
+        and param.get("schema", {}).get("type") == "array"
     )
-    matched = [
-        *([pagination] if pagination else []),
-        *((name, wires) for name, wires in _MIXINS if wires <= optional),
-    ]
-    bases = [name for name, _ in matched]
-    consumed = {wire for _, wires in matched for wire in wires}
-    return (["Filter"] if bases == _FILTER_BASES else bases), consumed
 
 
 def _check_locations(params: Sequence[Mapping[str, Any]]) -> None:
     for param in params:
         location = param["in"]
         if location != "path" and (
-            location not in _PARAM_MARKERS or param.get("style") == "deepObject"
+            location not in _PARAM_MARKERS
+            or param.get("style") in _UNSUPPORTED_STYLES
+            or _is_collapsed_array(param)
         ):
             msg = f"{param.get('style', location)!r} parameter {param['name']!r}"
             raise _Unsupported(msg)
@@ -263,17 +238,6 @@ class _Signature:
 
 
 @dataclass(slots=True)
-class _FilterModel:
-    name: str
-    bases: list[str]
-    fields: list[_Param]
-
-    @property
-    def required(self) -> bool:
-        return any(param.required for param in self.fields)
-
-
-@dataclass(slots=True)
 class _Operation:
     name: str
     decorator: str
@@ -282,7 +246,6 @@ class _Operation:
     positional: list[_Param]
     keyword: list[_Param]
     returns: str
-    filter: _FilterModel | None = None
 
 
 @dataclass(slots=True)
@@ -292,11 +255,8 @@ class _Skipped:
 
 
 class _Generator:
-    def __init__(
-        self, spec: MutableMapping[str, Any], class_name: str, *, filters: bool
-    ) -> None:
+    def __init__(self, spec: MutableMapping[str, Any], class_name: str) -> None:
         self.spec = spec
-        self.filters = filters
         self.model_names = {*_RESERVED_MODELS, class_name}
         self.method_names = set(_RESERVED_METHODS)
         self.used: set[str] = {"APIClient", "ClientT"}
@@ -331,11 +291,6 @@ class _Generator:
             header=_HEADER,
             class_name=class_name,
             import_groups=[group for group in groups if group],
-            filters=[
-                op.filter
-                for op in operations
-                if isinstance(op, _Operation) and op.filter is not None
-            ],
             operations=operations,
         )
 
@@ -367,7 +322,7 @@ class _Generator:
         signature = _Signature()
         params = self._parameters(item, operation)
         url = self._path_params(path, params, hint, signature)
-        filter_model = self._other_params(params, hint, signature)
+        self._other_params(params, hint, signature)
         body_options = self._body(operation, method, hint, signature)
         returns, stream = self._returns(operation, hint)
         decorator, stream_options = self._decorator(method, stream=stream)
@@ -382,7 +337,6 @@ class _Generator:
             positional=signature.positional,
             keyword=keyword_only,
             returns=returns,
-            filter=filter_model,
         )
 
     def _parameters(
@@ -415,13 +369,11 @@ class _Generator:
 
     def _other_params(
         self, params: Sequence[Mapping[str, Any]], hint: str, signature: _Signature
-    ) -> _FilterModel | None:
+    ) -> None:
         _check_locations(params)
-        query = [param for param in params if param["in"] == "query"]
-        filter_model = self._filter_model(query, hint) if self.filters else None
         for param in params:
             wire, location = param["name"], param["in"]
-            if location == "path" or (filter_model and location == "query"):
+            if location == "path":
                 continue
             name = _unique(_snake(wire), signature.names)
             annotation = self._scalar(
@@ -436,50 +388,6 @@ class _Generator:
                     required=param.get("required") is True,
                 )
             )
-        if filter_model is not None:
-            signature.add(
-                _Param(
-                    _unique("filters", signature.names),
-                    filter_model.name,
-                    self._use("Query"),
-                    required=filter_model.required,
-                )
-            )
-        return filter_model
-
-    def _filter_model(
-        self, query: Sequence[Mapping[str, Any]], hint: str
-    ) -> _FilterModel | None:
-        optional = {p["name"] for p in query if p.get("required") is not True}
-        bases, consumed = _filter_bases(optional)
-        if not bases and not any("__" in p["name"] for p in query):
-            return None
-        taken = {*_RESERVED_FIELDS, *(_MIXIN_FIELDS.get(w, w) for w in consumed)}
-        fields = []
-        for param in query:
-            wire = param["name"]
-            if wire in consumed:
-                continue
-            valid = wire.isidentifier() and not wire.startswith("_")
-            name = _unique(wire if valid else _snake(wire), taken)
-            annotation = self._scalar(
-                param.get("schema", {}), hint + _pascal(wire), wire
-            )
-            if name != wire:
-                self._use("Field")
-            fields.append(
-                _Param(
-                    name,
-                    annotation,
-                    options={} if name == wire else {"alias": wire},
-                    required=param.get("required") is True,
-                )
-            )
-        return _FilterModel(
-            name=_unique(f"{hint}Filter", self.model_names, ""),
-            bases=[self._use(base) for base in bases or ["BaseFilter"]],
-            fields=fields,
-        )
 
     def _body(
         self,
@@ -498,6 +406,8 @@ class _Generator:
         form_type = next((key for key in _FORM_TYPES if key in media), None)
         if form_type is not None and json_type is None:
             self._form(media[form_type].get("schema", {}), hint, signature)
+            if form_type == "multipart/form-data":
+                return {"headers": {"Content-Type": form_type}}
             return {}
         if not media:
             msg = "request body without content"
@@ -701,23 +611,19 @@ def _write_models(
     return {node.name for node in tree.body if isinstance(node, ast.ClassDef)}
 
 
-def generate(  # noqa: PLR0913
+def generate(
     source: str,
     output: Path,
     class_name: str | None = None,
     model_options: Mapping[str, Any] | None = None,
     base_model: str | None = None,
-    *,
-    filters: bool = True,
 ) -> None:
     """Generate an httpxic client package from an OpenAPI 3.x document.
 
     ``model_options`` are passed to ``datamodel_code_generator.generate()``
     over httpxic's defaults, e.g. ``{"target_python_version": "3.12"}``.
     ``base_model`` (``"package.module:Class"``) replaces the generated
-    ``BaseModel`` that every schema inherits from. With ``filters``, query
-    parameters matching ``httpxic.filters`` mixins (or ``field__lookup`` names)
-    are bundled into a generated filter class instead of raw parameters.
+    ``BaseModel`` that every schema inherits from.
     """
     model_options = model_options or {}
     reserved = _MODEL_RESERVED & model_options.keys()
@@ -733,7 +639,7 @@ def generate(  # noqa: PLR0913
         if class_name is None
         else _class_name(class_name)
     )
-    generator = _Generator(spec, class_name, filters=filters)
+    generator = _Generator(spec, class_name)
     client = generator.client_module(class_name)
     output.mkdir(parents=True, exist_ok=True)
     if generator.schemas:
@@ -769,10 +675,6 @@ def _config(path: Path) -> dict[str, Any]:
     if not isinstance(model_options, dict):
         msg = f"{path}: model_options must be a mapping"
         raise SystemExit(msg)
-    filters = config.get("filters", True)
-    if not isinstance(filters, bool):
-        msg = f"{path}: filters must be a boolean"
-        raise SystemExit(msg)
     class_name = config.get("class_name")
     base_model = config.get("base_model")
     spec = str(config["spec"])
@@ -782,7 +684,6 @@ def _config(path: Path) -> dict[str, Any]:
         "class_name": None if class_name is None else str(class_name),
         "base_model": None if base_model is None else str(base_model),
         "model_options": model_options,
-        "filters": filters,
     }
 
 
@@ -821,8 +722,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         required=True,
         metavar="FILE",
         help=(
-            "JSON or YAML config "
-            "(spec, output, class_name, base_model, model_options, filters)"
+            "JSON or YAML config (spec, output, class_name, base_model, model_options)"
         ),
     )
     args = parser.parse_args(argv)

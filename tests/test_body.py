@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
@@ -10,14 +10,13 @@ from httpxic import APIClient, ClientT, EncodeOptions, patch
 from tests.conftest import CreateUser, DemoClient, UpdateUser, User, resolve
 
 if TYPE_CHECKING:
-    import httpx2
     import respx
 
 pytestmark = pytest.mark.anyio
 
 
 async def test_post_serializes_body_and_parses_response(
-    client: DemoClient, respx_mock: respx.MockRouter
+    client: DemoClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.post("/users").mock(
         return_value=httpx.Response(201, json={"id": 1, "email": "new@x.com"})
@@ -31,7 +30,7 @@ async def test_post_serializes_body_and_parses_response(
 
 
 async def test_put_combines_path_and_body(
-    client: DemoClient, respx_mock: respx.MockRouter
+    client: DemoClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.put("/users/7").mock(
         return_value=httpx.Response(200, json={"id": 7, "email": "p@q.com"})
@@ -44,7 +43,7 @@ async def test_put_combines_path_and_body(
 
 
 async def test_patch_body_with_unset_optional_field_serializes_as_null(
-    client: DemoClient, respx_mock: respx.MockRouter
+    client: DemoClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.patch("/users/3").mock(
         return_value=httpx.Response(200, json={"id": 3, "email": "a@b.com"})
@@ -57,7 +56,7 @@ async def test_patch_body_with_unset_optional_field_serializes_as_null(
 
 
 async def test_patch_with_exclude_unset_omits_unset_optional_field(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     class ExcludeUnsetClient(APIClient[ClientT]):
         @patch("/users/{user_id}", serializer_options=EncodeOptions(exclude_unset=True))
@@ -74,7 +73,7 @@ async def test_patch_with_exclude_unset_omits_unset_optional_field(
 
 
 async def test_post_sends_json_content_type(
-    client: DemoClient, respx_mock: respx.MockRouter
+    client: DemoClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.post("/users").mock(
         return_value=httpx.Response(201, json={"id": 1, "email": "x@y.com"})

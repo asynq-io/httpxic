@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING, Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
 import pytest
@@ -23,7 +23,6 @@ from httpxic.endpoints import _adapter
 from tests.conftest import resolve
 
 if TYPE_CHECKING:
-    import httpx2
     import respx
 
 pytestmark = pytest.mark.anyio
@@ -31,10 +30,10 @@ pytestmark = pytest.mark.anyio
 
 class TimeClient(APIClient[ClientT]):
     @get("/events")
-    def list_events(self) -> list[dict]: ...
+    def list_events(self) -> list[dict[str, Any]]: ...
 
     @post("/events")
-    def create_event(self, data: dict) -> dict: ...
+    def create_event(self, data: dict[str, Any]) -> dict[str, Any]: ...
 
     @head("/ping")
     def ping(self) -> None: ...
@@ -44,7 +43,7 @@ class TimeClient(APIClient[ClientT]):
 
 
 async def test_plain_dict_body_is_serialized(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     route = respx_mock.post("/events").mock(
         return_value=httpx.Response(200, json={"ok": True})
@@ -58,7 +57,7 @@ async def test_plain_dict_body_is_serialized(
 
 
 async def test_head_and_options_methods(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     head_route = respx_mock.head("/ping").mock(return_value=httpx.Response(200))
     opts_route = respx_mock.options("/ping").mock(return_value=httpx.Response(204))
@@ -86,14 +85,14 @@ class MarkerClient(APIClient[ClientT]):
         item_id: Annotated[int, Path()],
         fields: Annotated[str | None, Query()] = None,
         x_request_id: Annotated[str | None, Header(alias="X-Request-ID")] = None,
-    ) -> dict: ...
+    ) -> dict[str, Any]: ...
 
     @post("/items")
     def create_item(
         self,
-        data: Annotated[dict, Body()],
+        data: Annotated[dict[str, Any], Body()],
         x_request_id: Annotated[str | None, Header(alias="X-Request-ID")] = None,
-    ) -> dict: ...
+    ) -> dict[str, Any]: ...
 
     @delete("/items/{item_id}")
     def remove_item(
@@ -103,7 +102,7 @@ class MarkerClient(APIClient[ClientT]):
 
 
 async def test_query_marker_sends_to_query_params(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     route = respx_mock.get("/items/1").mock(return_value=httpx.Response(200, json={}))
 
@@ -113,7 +112,7 @@ async def test_query_marker_sends_to_query_params(
 
 
 async def test_query_marker_default_used_when_omitted(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     route = respx_mock.get("/items/1").mock(return_value=httpx.Response(200, json={}))
 
@@ -123,7 +122,7 @@ async def test_query_marker_default_used_when_omitted(
 
 
 async def test_header_marker_sends_with_alias(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     route = respx_mock.get("/items/1").mock(return_value=httpx.Response(200, json={}))
 
@@ -133,7 +132,7 @@ async def test_header_marker_sends_with_alias(
 
 
 async def test_body_marker_allows_keyword_body(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     route = respx_mock.post("/items").mock(
         return_value=httpx.Response(201, json={"id": 1})
@@ -145,7 +144,7 @@ async def test_body_marker_allows_keyword_body(
 
 
 async def test_path_marker_required_raises_on_missing(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     respx_mock.delete("/items/1").mock(return_value=httpx.Response(204))
 
@@ -158,7 +157,7 @@ def test_unused_path_placeholder_raises_at_definition_time() -> None:
 
         class BadClient(APIClient[ClientT]):
             @get("/users/{user_id}")
-            def list_users(self) -> list[dict]: ...
+            def list_users(self) -> list[dict[str, Any]]: ...
 
 
 def test_multiple_implicit_body_params_raises_at_definition_time() -> None:
@@ -166,4 +165,6 @@ def test_multiple_implicit_body_params_raises_at_definition_time() -> None:
 
         class BadClient(APIClient[ClientT]):
             @post("/items")
-            def create(self, data: dict, extra: dict) -> dict: ...
+            def create(
+                self, data: dict[str, Any], extra: dict[str, Any]
+            ) -> dict[str, Any]: ...

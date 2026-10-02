@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import AbstractAsyncContextManager
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import httpx2
@@ -48,7 +48,7 @@ async def read_stream(
 
 
 async def test_request_returns_error_response_unchecked(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     respx_mock.get("/things").mock(return_value=httpx.Response(500))
 
@@ -61,7 +61,7 @@ async def test_request_returns_error_response_unchecked(
     "method", ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 )
 async def test_request_sends_the_given_method(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient, method: str
+    respx_mock: respx.MockRouter, http: Any, method: str
 ) -> None:
     route = respx_mock.request(method, "/things").mock(return_value=httpx.Response(200))
 
@@ -72,7 +72,7 @@ async def test_request_sends_the_given_method(
 
 
 async def test_stream_yields_error_response_unchecked(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     respx_mock.get("/things").mock(return_value=httpx.Response(503, text="busy"))
 
@@ -83,7 +83,7 @@ async def test_stream_yields_error_response_unchecked(
 
 
 async def test_stream_yields_successful_response(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     respx_mock.get("/things").mock(return_value=httpx.Response(200, text="ok"))
 
@@ -93,7 +93,7 @@ async def test_stream_yields_successful_response(
 
 
 async def test_endpoint_raises_on_error_status_by_default(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     respx_mock.get("/things/1").mock(
         return_value=httpx.Response(503, json={"detail": "overloaded"})
@@ -106,7 +106,7 @@ async def test_endpoint_raises_on_error_status_by_default(
 
 
 async def test_endpoint_returns_error_response_when_not_raising(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     respx_mock.get("/things/1").mock(return_value=httpx.Response(503, text="busy"))
 
@@ -117,7 +117,7 @@ async def test_endpoint_returns_error_response_when_not_raising(
 
 
 async def test_decode_options_are_passed_to_response_validation(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     respx_mock.get("/things/1").mock(return_value=httpx.Response(200, json={"id": "1"}))
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
@@ -10,7 +10,6 @@ from httpxic import APIClient, ClientT, delete, get
 from tests.conftest import resolve
 
 if TYPE_CHECKING:
-    import httpx2
     import respx
 
 pytestmark = pytest.mark.anyio
@@ -33,18 +32,16 @@ class OptionalItemClient(APIClient[ClientT]):
 
 
 async def test_none_return_type_returns_none(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     respx_mock.delete("/items/1").mock(return_value=httpx.Response(204))
 
-    result = await resolve(OptionalItemClient(http).drop_item(item_id=1))  # type: ignore[func-returns-value]
+    result = await resolve(OptionalItemClient(http).drop_item(item_id=1))
 
     assert result is None
 
 
-async def test_empty_body_returns_none(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
-) -> None:
+async def test_empty_body_returns_none(respx_mock: respx.MockRouter, http: Any) -> None:
     respx_mock.get("/items/1").mock(return_value=httpx.Response(204))
 
     result = await resolve(OptionalItemClient(http).get_item(item_id=1))
@@ -53,7 +50,7 @@ async def test_empty_body_returns_none(
 
 
 async def test_list_response_parsed_via_type_adapter(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     respx_mock.get("/items").mock(
         return_value=httpx.Response(
@@ -68,7 +65,7 @@ async def test_list_response_parsed_via_type_adapter(
 
 
 async def test_response_validation_error_propagates(
-    respx_mock: respx.MockRouter, http: httpx2.Client | httpx2.AsyncClient
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
     respx_mock.get("/items/1").mock(
         return_value=httpx.Response(200, json={"id": "not-an-int", "name": "x"})
@@ -79,7 +76,7 @@ async def test_response_validation_error_propagates(
 
 
 async def test_api_client_wraps_the_given_client(
-    http: httpx2.Client | httpx2.AsyncClient,
+    http: Any,
 ) -> None:
     c = OptionalItemClient(http)
 

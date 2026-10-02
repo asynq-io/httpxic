@@ -4,18 +4,19 @@ from typing import TYPE_CHECKING, Concatenate, Literal, Protocol
 
 from typing_extensions import Unpack
 
-from .endpoints import Endpoint, P, R, SelfT, SSEEndpoint
+from .endpoints import Endpoint, P, PaginatedEndpoint, R, SelfT, SSEEndpoint
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
 
-    from .types import EncodeOptions, EndpointOptions
+    from .types import EncodeOptions, EndpointOptions, NextRequest, RetryDecorator
 
 __all__ = [
     "delete",
     "get",
     "head",
     "options",
+    "paginated",
     "patch",
     "post",
     "put",
@@ -37,13 +38,20 @@ class _SSEDecorator(Protocol):
     ) -> SSEEndpoint[P, R]: ...
 
 
-def _make_decorator(
+class _PaginatedDecorator(Protocol[R]):
+    def __call__(
+        self, func: Callable[Concatenate[SelfT, P], R], /
+    ) -> PaginatedEndpoint[P, R]: ...
+
+
+def _make_decorator(  # noqa: PLR0913
     method: str,
     path: str,
+    *,
     serializer_options: EncodeOptions | None,
     options: EndpointOptions,
-    *,
     raise_for_status: bool,
+    retry: RetryDecorator | None,
 ) -> _EndpointDecorator:
     def wrap(func: Callable[Concatenate[SelfT, P], R]) -> Endpoint[P, R]:
         return Endpoint(
@@ -53,6 +61,7 @@ def _make_decorator(
             serializer_options=serializer_options,
             raise_for_status=raise_for_status,
             request_options=options,
+            retry=retry,
         )
 
     return wrap
@@ -62,11 +71,17 @@ def get(
     path: str,
     *,
     raise_for_status: bool = True,
+    retry: RetryDecorator | None = None,
     **options: Unpack[EndpointOptions],
 ) -> _EndpointDecorator:
     """Declare the decorated method as a ``GET`` request to ``path``."""
     return _make_decorator(
-        "GET", path, None, options, raise_for_status=raise_for_status
+        "GET",
+        path,
+        serializer_options=None,
+        options=options,
+        raise_for_status=raise_for_status,
+        retry=retry,
     )
 
 
@@ -75,11 +90,17 @@ def post(
     *,
     serializer_options: EncodeOptions | None = None,
     raise_for_status: bool = True,
+    retry: RetryDecorator | None = None,
     **options: Unpack[EndpointOptions],
 ) -> _EndpointDecorator:
     """Declare the decorated method as a ``POST`` request to ``path``."""
     return _make_decorator(
-        "POST", path, serializer_options, options, raise_for_status=raise_for_status
+        "POST",
+        path,
+        serializer_options=serializer_options,
+        options=options,
+        raise_for_status=raise_for_status,
+        retry=retry,
     )
 
 
@@ -88,11 +109,17 @@ def put(
     *,
     serializer_options: EncodeOptions | None = None,
     raise_for_status: bool = True,
+    retry: RetryDecorator | None = None,
     **options: Unpack[EndpointOptions],
 ) -> _EndpointDecorator:
     """Declare the decorated method as a ``PUT`` request to ``path``."""
     return _make_decorator(
-        "PUT", path, serializer_options, options, raise_for_status=raise_for_status
+        "PUT",
+        path,
+        serializer_options=serializer_options,
+        options=options,
+        raise_for_status=raise_for_status,
+        retry=retry,
     )
 
 
@@ -101,11 +128,17 @@ def patch(
     *,
     serializer_options: EncodeOptions | None = None,
     raise_for_status: bool = True,
+    retry: RetryDecorator | None = None,
     **options: Unpack[EndpointOptions],
 ) -> _EndpointDecorator:
     """Declare the decorated method as a ``PATCH`` request to ``path``."""
     return _make_decorator(
-        "PATCH", path, serializer_options, options, raise_for_status=raise_for_status
+        "PATCH",
+        path,
+        serializer_options=serializer_options,
+        options=options,
+        raise_for_status=raise_for_status,
+        retry=retry,
     )
 
 
@@ -113,11 +146,17 @@ def delete(
     path: str,
     *,
     raise_for_status: bool = True,
+    retry: RetryDecorator | None = None,
     **options: Unpack[EndpointOptions],
 ) -> _EndpointDecorator:
     """Declare the decorated method as a ``DELETE`` request to ``path``."""
     return _make_decorator(
-        "DELETE", path, None, options, raise_for_status=raise_for_status
+        "DELETE",
+        path,
+        serializer_options=None,
+        options=options,
+        raise_for_status=raise_for_status,
+        retry=retry,
     )
 
 
@@ -125,11 +164,17 @@ def head(
     path: str,
     *,
     raise_for_status: bool = True,
+    retry: RetryDecorator | None = None,
     **options: Unpack[EndpointOptions],
 ) -> _EndpointDecorator:
     """Declare the decorated method as a ``HEAD`` request to ``path``."""
     return _make_decorator(
-        "HEAD", path, None, options, raise_for_status=raise_for_status
+        "HEAD",
+        path,
+        serializer_options=None,
+        options=options,
+        raise_for_status=raise_for_status,
+        retry=retry,
     )
 
 
@@ -137,11 +182,17 @@ def options(
     path: str,
     *,
     raise_for_status: bool = True,
+    retry: RetryDecorator | None = None,
     **options: Unpack[EndpointOptions],
 ) -> _EndpointDecorator:
     """Declare the decorated method as an ``OPTIONS`` request to ``path``."""
     return _make_decorator(
-        "OPTIONS", path, None, options, raise_for_status=raise_for_status
+        "OPTIONS",
+        path,
+        serializer_options=None,
+        options=options,
+        raise_for_status=raise_for_status,
+        retry=retry,
     )
 
 
@@ -177,6 +228,35 @@ def sse(
             serializer_options=serializer_options,
             raise_for_status=raise_for_status,
             request_options=options,
+        )
+
+    return wrap
+
+
+def paginated(
+    path: str,
+    *,
+    next_request: Callable[[R], NextRequest | None],
+    retry: RetryDecorator | None = None,
+    **options: Unpack[EndpointOptions],
+) -> _PaginatedDecorator[R]:
+    """Declare the decorated method as a paginated ``GET`` request to ``path``.
+
+    On an ``httpx2.Client`` it yields every parsed page with ``for``, on an
+    ``httpx2.AsyncClient`` with ``async for``, requesting each page only when
+    iteration reaches it. ``next_request`` receives the page just parsed and
+    returns the ``params``/``headers`` to merge over the previous request for
+    the next page, or ``None`` when it was the last one. ``retry`` wraps the
+    request of every page on its own, so pages already yielded are not refetched.
+    """
+
+    def wrap(func: Callable[Concatenate[SelfT, P], R]) -> PaginatedEndpoint[P, R]:
+        return PaginatedEndpoint(
+            func,
+            path,
+            next_request=next_request,
+            request_options=options,
+            retry=retry,
         )
 
     return wrap

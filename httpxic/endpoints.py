@@ -4,6 +4,7 @@ import collections.abc
 import enum
 import functools
 import inspect
+import itertools
 import re
 import types
 import typing
@@ -25,17 +26,16 @@ from pydantic import BaseModel, TypeAdapter
 from typing_extensions import ParamSpec, Self
 
 from .exceptions import EmptyResponseError
-from .filters import to_params
 from .params import Body, Param, Path, Query
-from .types import EncodeOptions, EndpointOptions, RequestOptions
+from .types import EncodeOptions, EndpointOptions, NextRequest, RequestOptions
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Iterator, Mapping
 
     from .client import APIClient
-    from .types import DecodeOptions
+    from .types import DecodeOptions, RetryDecorator
 
-__all__ = ["Endpoint", "SSEEndpoint"]
+__all__ = ["Endpoint", "PaginatedEndpoint", "SSEEndpoint"]
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -219,8 +219,9 @@ def _categorize_params(
     params: list[_ResolvedParam] = []
     body_found = False
 
-    for name, param in signature.parameters.items():
-        if name == "self" or param.kind in _VAR_KINDS:
+    # the first parameter receives the client, whatever it is named
+    for name, param in itertools.islice(signature.parameters.items(), 1, None):
+        if param.kind in _VAR_KINDS:
             continue
         marker = _marker_from_annotation(hints.get(name))
         if marker is None:
@@ -299,6 +300,16 @@ def _normalize_value(value: Any) -> Any:
     return value
 
 
+def _header_value(value: Any) -> str | bytes:
+    """Render a header value; httpx2 only accepts ``str`` and ``bytes``."""
+    value = _normalize_value(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (str, bytes)):
+        return value
+    return str(value)
+
+
 def _quote_path_value(value: Any) -> str:
     quoted = quote(str(_normalize_value(value)), safe="")
     if quoted in {".", ".."}:
@@ -306,6 +317,10 @@ def _quote_path_value(value: Any) -> str:
         # would escape its path segment; encode the dots to keep it in place.
         return quoted.replace(".", "%2E")
     return quoted
+
+
+def _model_params(model: BaseModel) -> dict[str, Any]:
+    return model.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
 def _collect_values(
@@ -317,10 +332,13 @@ def _collect_values(
         if p.kind == "path":
             collected.path[p.name] = _quote_path_value(value)
         elif p.kind == "query" and isinstance(value, BaseModel):
-            collected.alias["query"].update(to_params(value))
+            collected.alias["query"].update(_model_params(value))
+        elif p.kind == "form" and isinstance(value, BaseModel):
+            collected.multipart["form"].update(_model_params(value))
         elif p.kind in _ALIAS_KINDS:
             if value is not None:
-                collected.alias[p.kind][p.field_name] = _normalize_value(value)
+                render = _header_value if p.kind == "header" else _normalize_value
+                collected.alias[p.kind][p.field_name] = render(value)
         elif p.kind == "body":
             collected.body = value
         elif value is not None:
@@ -334,16 +352,33 @@ def _build_url(path: str, path_values: dict[str, str]) -> str:
     return _PATH_PATTERN.sub(lambda match: path_values[match.group(1)], path)
 
 
+def _form_parts(form: Mapping[str, Any]) -> list[tuple[str, tuple[None, str | bytes]]]:
+    """Render form fields as multipart parts, repeating list values.
+
+    httpx2 only encodes multipart when ``files`` is non-empty, so plain fields
+    go there as filename-less parts, which are sent like ordinary form data.
+    """
+    return [
+        (name, (None, _header_value(item)))
+        for name, value in form.items()
+        for item in (value if isinstance(value, (list, tuple)) else [value])
+    ]
+
+
 def _apply_body(
     config: _EndpointConfig,
     collected: _CollectedValues,
     options: RequestOptions,
     content_type: str,
 ) -> None:
-    if collected.multipart["form"]:
-        options["data"] = collected.multipart["form"]
-    if collected.multipart["file"]:
-        options["files"] = collected.multipart["file"]
+    form, files = collected.multipart["form"], collected.multipart["file"]
+    if form and not files and _is_multipart(content_type):
+        options["files"] = _form_parts(form)
+    else:
+        if form:
+            options["data"] = form
+        if files:
+            options["files"] = files
     if not config.has_body_param:
         return
     if not _is_json(content_type):
@@ -378,10 +413,7 @@ def _merge_cookie_header(headers: dict[str, Any], cookies: dict[str, Any]) -> No
     and stays in front; the ``Cookie()`` pairs are appended after it, so neither
     side is dropped.
     """
-    key = next(
-        (name for name in headers if name.lower() == _COOKIE_HEADER.lower()),
-        _COOKIE_HEADER,
-    )
+    key = _header_key(headers, _COOKIE_HEADER) or _COOKIE_HEADER
     pairs = [_cookie_pair(name, value) for name, value in cookies.items()]
     explicit = headers.get(key)
     if explicit:
@@ -423,19 +455,37 @@ def _evaluate(
     return value() if callable(value) else value
 
 
+def _content_type(headers: dict[str, Any]) -> Any:
+    """Return the request content type, dropping a multipart one without a boundary.
+
+    httpx2 keeps an explicit ``Content-Type`` over the one it generates, so a
+    bare ``multipart/form-data`` would leave the body unparseable.
+    """
+    key = _header_key(headers, _CONTENT_TYPE)
+    if key is None:
+        return ""
+    content_type = headers[key]
+    if _is_multipart(content_type) and "boundary=" not in str(content_type).lower():
+        del headers[key]
+    return content_type
+
+
 def _prepare_request(
     config: _EndpointConfig, arguments: dict[str, Any], endpoint: EndpointOptions
 ) -> tuple[str, RequestOptions]:
     collected = _collect_values(config.params, arguments)
     options = cast("RequestOptions", {**endpoint})
+    # the endpoint's own params/headers may be callables; never pass those on
+    options.pop("params", None)
+    options.pop("headers", None)
     query = {**_evaluate(endpoint.get("params", {})), **collected.alias["query"]}
     if query:
         options["params"] = query
     endpoint_headers = _evaluate(endpoint.get("headers", {}))
     headers = _build_headers(config, collected, endpoint_headers)
+    content_type = _content_type(headers)
     if headers:
         options["headers"] = headers
-    content_type = headers.get(_header_key(headers, _CONTENT_TYPE) or "", "")
     _apply_body(config, collected, options, content_type)
     return _build_url(config.path, collected.path), options
 
@@ -468,14 +518,20 @@ def _parse_event(
 
 
 def _serializer_options(overrides: EncodeOptions | None) -> EncodeOptions:
-    if overrides is None:
-        return EncodeOptions(by_alias=True)
-    return overrides.copy()
+    return cast("EncodeOptions", {"by_alias": True, **(overrides or {})})
+
+
+def _essence(media_type: str) -> str:
+    return media_type.partition(";")[0].strip().lower()
 
 
 def _is_json(media_type: str) -> bool:
-    essence = media_type.partition(";")[0].strip().lower()
+    essence = _essence(media_type)
     return essence == "application/json" or essence.endswith("+json")
+
+
+def _is_multipart(media_type: str) -> bool:
+    return _essence(media_type) == "multipart/form-data"
 
 
 def _build_config(  # noqa: PLR0913
@@ -515,8 +571,13 @@ def _build_config(  # noqa: PLR0913
     )
 
 
+def _no_retry(func: Callable[..., Any]) -> Callable[..., Any]:
+    return func
+
+
 class _BaseEndpoint(Generic[P, R]):
     _stream: ClassVar[bool] = False
+    __name__: str
 
     def __init__(  # noqa: PLR0913
         self,
@@ -527,6 +588,7 @@ class _BaseEndpoint(Generic[P, R]):
         serializer_options: EncodeOptions | None,
         raise_for_status: bool,
         request_options: EndpointOptions,
+        retry: RetryDecorator | None = None,
     ) -> None:
         if inspect.iscoroutinefunction(func):
             msg = (
@@ -549,14 +611,35 @@ class _BaseEndpoint(Generic[P, R]):
         )
         self._method = method
         self._request_options = request_options
+        decorate = retry or _no_retry
+        self._send = decorate(self._send_once)
+        self._asend = decorate(self._asend_once)
         functools.update_wrapper(self, func)
+
+    def _send_once(
+        self, client: APIClient[httpx2.Client], url: str, options: RequestOptions
+    ) -> Any:
+        response = client.request(self._method, url, **options)
+        return _parse_response(self._config, response, client.decode_options)
+
+    async def _asend_once(
+        self, client: APIClient[httpx2.AsyncClient], url: str, options: RequestOptions
+    ) -> Any:
+        response = await client.request(self._method, url, **options)
+        return _parse_response(self._config, response, client.decode_options)
+
+    def _bind(
+        self, client: APIClient[Any], args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> dict[str, Any]:
+        bound = self._config.signature.bind(client, *args, **kwargs)
+        bound.apply_defaults()
+        return bound.arguments
 
     def _prepare(
         self, client: APIClient[Any], args: tuple[Any, ...], kwargs: dict[str, Any]
     ) -> tuple[str, RequestOptions]:
-        bound = self._config.signature.bind(client, *args, **kwargs)
-        bound.apply_defaults()
-        return _prepare_request(self._config, bound.arguments, self._request_options)
+        arguments = self._bind(client, args, kwargs)
+        return _prepare_request(self._config, arguments, self._request_options)
 
     def __call__(
         self, client: APIClient[Any], /, *args: P.args, **kwargs: P.kwargs
@@ -591,23 +674,11 @@ class Endpoint(_BaseEndpoint[P, R]):
         self, client: APIClient[Any], /, *args: P.args, **kwargs: P.kwargs
     ) -> R | Coroutine[Any, Any, R]:
         url, options = self._prepare(client, args, kwargs)
-        if client.is_async:
-            return self._acall(client, url, options)
-        response = client.request(self._method, url, **options)
-        return cast("R", _parse_response(self._config, response, client.decode_options))
-
-    async def _acall(
-        self, client: APIClient[httpx2.AsyncClient], url: str, options: RequestOptions
-    ) -> R:
-        response = await client.request(self._method, url, **options)
-        return cast("R", _parse_response(self._config, response, client.decode_options))
+        send = self._asend if client.is_async else self._send
+        return cast("R | Coroutine[Any, Any, R]", send(client, url, options))
 
 
-class SSEEndpoint(_BaseEndpoint[P, R]):
-    """A declared event stream; an iterator of ``R``, async on an async client."""
-
-    _stream = True
-
+class _IteratorEndpoint(_BaseEndpoint[P, R]):
     @overload
     def __get__(self, instance: None, owner: type[Any]) -> Self: ...
 
@@ -631,14 +702,27 @@ class SSEEndpoint(_BaseEndpoint[P, R]):
     def __call__(
         self, client: APIClient[Any], /, *args: P.args, **kwargs: P.kwargs
     ) -> Iterator[R] | AsyncIterator[R]:
-        url, options = self._prepare(client, args, kwargs)
+        arguments = self._bind(client, args, kwargs)
         if client.is_async:
-            return self._aiter(client, url, options)
-        return self._iter(client, url, options)
+            return self._aiter(client, arguments)
+        return self._iter(client, arguments)
 
-    def _iter(
-        self, client: APIClient[Any], url: str, options: RequestOptions
-    ) -> Iterator[R]:
+    def _iter(self, client: APIClient[Any], arguments: dict[str, Any]) -> Iterator[R]:
+        raise NotImplementedError
+
+    def _aiter(
+        self, client: APIClient[httpx2.AsyncClient], arguments: dict[str, Any]
+    ) -> AsyncIterator[R]:
+        raise NotImplementedError
+
+
+class SSEEndpoint(_IteratorEndpoint[P, R]):
+    """A declared event stream; an iterator of ``R``, async on an async client."""
+
+    _stream = True
+
+    def _iter(self, client: APIClient[Any], arguments: dict[str, Any]) -> Iterator[R]:
+        url, options = _prepare_request(self._config, arguments, self._request_options)
         with client.stream(self._method, url, **options) as response:
             if self._config.raise_for_status and not response.is_success:
                 response.read()
@@ -649,8 +733,9 @@ class SSEEndpoint(_BaseEndpoint[P, R]):
                 )
 
     async def _aiter(
-        self, client: APIClient[httpx2.AsyncClient], url: str, options: RequestOptions
+        self, client: APIClient[httpx2.AsyncClient], arguments: dict[str, Any]
     ) -> AsyncIterator[R]:
+        url, options = _prepare_request(self._config, arguments, self._request_options)
         async with client.stream(self._method, url, **options) as response:
             if self._config.raise_for_status and not response.is_success:
                 await response.aread()
@@ -659,3 +744,55 @@ class SSEEndpoint(_BaseEndpoint[P, R]):
                 yield cast(
                     "R", _parse_event(self._config, event, client.decode_options)
                 )
+
+
+class PaginatedEndpoint(_IteratorEndpoint[P, R]):
+    """A declared paginated ``GET``; iterates its pages, async on an async client."""
+
+    def __init__(
+        self,
+        func: Callable[..., Any],
+        path: str,
+        *,
+        next_request: Callable[[R], NextRequest | None],
+        request_options: EndpointOptions,
+        retry: RetryDecorator | None,
+    ) -> None:
+        super().__init__(
+            func,
+            "GET",
+            path,
+            serializer_options=None,
+            raise_for_status=True,
+            request_options=request_options,
+            retry=retry,
+        )
+        self._next_request = next_request
+
+    def _next_options(self, options: RequestOptions, page: R) -> RequestOptions | None:
+        update = self._next_request(page)
+        if update is None:
+            return None
+        params = {**cast("Mapping[str, Any]", options.get("params") or {})}
+        params.update(update.get("params", {}))
+        headers = {**cast("Mapping[str, Any]", options.get("headers") or {})}
+        _override_headers(headers, update.get("headers", {}))
+        return {**options, "params": params, "headers": headers}
+
+    def _iter(self, client: APIClient[Any], arguments: dict[str, Any]) -> Iterator[R]:
+        url, first = _prepare_request(self._config, arguments, self._request_options)
+        options: RequestOptions | None = first
+        while options is not None:
+            page = cast("R", self._send(client, url, options))
+            yield page
+            options = self._next_options(options, page)
+
+    async def _aiter(
+        self, client: APIClient[httpx2.AsyncClient], arguments: dict[str, Any]
+    ) -> AsyncIterator[R]:
+        url, first = _prepare_request(self._config, arguments, self._request_options)
+        options: RequestOptions | None = first
+        while options is not None:
+            page = cast("R", await self._asend(client, url, options))
+            yield page
+            options = self._next_options(options, page)

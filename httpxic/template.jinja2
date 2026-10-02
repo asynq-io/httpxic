@@ -9,12 +9,6 @@
 {{ p.name }}: Annotated[{{ optional(p) }}, {{ p.marker }}({% for key, value in p.options.items() %}{{ ", " if not loop.first }}{{ key }}={{ value | literal }}{% endfor %})]{{ " = None" if not p.required }}
 {%- endif %}
 {%- endmacro %}
-{% macro field(p) -%}
-{{ p.name }}: {{ optional(p) }}
-{%- if p.options %} = Field({{ "default=None, " if not p.required }}alias={{ p.options.alias | literal }})
-{%- elif not p.required %} = None
-{%- endif %}
-{%- endmacro %}
 {% macro signature(op) -%}
 self
 {%- for p in op.positional %}, {{ param(p) }}{% endfor %}
@@ -38,16 +32,6 @@ from {{ module }} import (
 {% endif %}
 {% for module, names in group %}
 {{ import_from(module, names) }}
-{% endfor %}
-{% endfor %}
-{% for model in filters %}
-
-
-class {{ model.name }}({{ model.bases | join(", ") }}):
-{% for p in model.fields %}
-    {{ field(p) }}
-{% else %}
-    pass
 {% endfor %}
 {% endfor %}
 
