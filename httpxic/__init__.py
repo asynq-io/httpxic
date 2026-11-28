@@ -1,40 +1,64 @@
 from importlib.metadata import version
 
-from .client import APIClient
-from .decorators import delete, get, head, options, patch, post, put, sse
-from .events import ServerSentEvent, aiter_sse
-from .exceptions import ClientClosedError, EmptyResponseError, HttpxicError
+from httpx2 import ServerSentEvent
+
+from .client import APIClient, ClientT
+from .decorators import (
+    delete,
+    get,
+    head,
+    options,
+    paginated,
+    patch,
+    post,
+    put,
+    request,
+    sse,
+)
+from .endpoints import Call
+from .exceptions import EmptyResponseError, HttpxicError
 from .params import Body, Cookie, File, Form, Header, Param, Path, Query
-from .types import ClientOptions, DecodeOptions, EncodeOptions, RequestOptions
+from .types import (
+    DecodeOptions,
+    EncodeOptions,
+    EndpointOptions,
+    NextRequest,
+    RequestOptions,
+    RetryDecorator,
+)
 
 __version__ = version("httpxic")
 
 __all__ = [
     "APIClient",
     "Body",
-    "ClientClosedError",
-    "ClientOptions",
+    "Call",
+    "ClientT",
     "Cookie",
     "DecodeOptions",
     "EmptyResponseError",
     "EncodeOptions",
+    "EndpointOptions",
     "File",
     "Form",
     "Header",
     "HttpxicError",
+    "NextRequest",
     "Param",
     "Path",
     "Query",
     "RequestOptions",
+    "RetryDecorator",
     "ServerSentEvent",
     "__version__",
-    "aiter_sse",
     "delete",
     "get",
     "head",
     "options",
+    "paginated",
     "patch",
     "post",
     "put",
+    "request",
     "sse",
 ]

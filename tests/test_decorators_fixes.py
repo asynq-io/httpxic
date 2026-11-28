@@ -3,15 +3,21 @@ from __future__ import annotations
 import enum
 import json
 import warnings
+from datetime import datetime, timezone
+from email import policy
+from email.parser import BytesParser
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Union
+from urllib.parse import parse_qs
 
 import httpx
+import httpx2
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from httpxic import (
     APIClient,
     Body,
+    ClientT,
     Cookie,
     EmptyResponseError,
     File,
@@ -23,17 +29,16 @@ from httpxic import (
     get,
     post,
 )
-from httpxic.decorators import (
+from httpxic.endpoints import (
     _adapter,
     _marker_from_annotation,
     _quote_path_value,
     _ResolvedParam,
     _serializer_options,
 )
+from tests.conftest import resolve
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
-
     import respx
 
 pytestmark = pytest.mark.anyio
@@ -44,148 +49,186 @@ class Item(BaseModel):
     name: str
 
 
+class LoginModel(BaseModel):
+    username: str = Field(alias="user")
+    role: str
+    remember: bool | None = None
+
+
 class Color(enum.Enum):
     RED = "red"
     BLUE = "blue"
+
+
+class Window(BaseModel):
+    since: datetime
+    tags: set[str]
+    color: Color | None = None
+    search: str | None = Field(default=None, alias="q")
+    limit: int | None = None
 
 
 class Weird(Query):
     kind: ClassVar[str] = "weird"
 
 
-class FixClient(APIClient):
+class FixClient(APIClient[ClientT]):
     @post("/form")
-    async def submit_form(
+    def submit_form(
         self,
         name: Annotated[str, Form()],
         age: Annotated[int, Form()],
     ) -> None: ...
 
+    @post("/form-model")
+    def submit_form_model(self, data: Annotated[LoginModel, Form()]) -> None: ...
+
     @post("/upload")
-    async def upload(
+    def upload(
         self,
         meta: Annotated[str, Form()],
         payload: Annotated[bytes, File()],
     ) -> None: ...
 
+    @post("/multipart-form", headers={"Content-Type": "multipart/form-data"})
+    def submit_multipart_form(
+        self,
+        name: Annotated[str, Form()],
+        tags: Annotated[list[str], Form()],
+        urgent: Annotated[bool, Form()],
+    ) -> None: ...
+
+    @post("/multipart-upload", headers={"Content-Type": "multipart/form-data"})
+    def upload_multipart(
+        self,
+        meta: Annotated[str, Form()],
+        payload: Annotated[bytes, File()],
+    ) -> None: ...
+
+    @get("/window")
+    def list_window(
+        self,
+        window: Annotated[Window, Query()],
+        page_size: Annotated[int | None, Query()] = None,
+    ) -> dict[str, Any]: ...
+
     @post("/form-optional")
-    async def submit_optional_form(
+    def submit_optional_form(
         self,
         name: Annotated[str, Form()],
         nick: Annotated[str | None, Form()] = None,
     ) -> None: ...
 
     @post("/upload-optional")
-    async def upload_optional_file(
+    def upload_optional_file(
         self,
         meta: Annotated[str, Form()],
         payload: Annotated[bytes | None, File()] = None,
     ) -> None: ...
 
     @post("/trigger")
-    async def trigger(self, job_id: Annotated[int, Query()]) -> None: ...
+    def trigger(self, job_id: Annotated[int, Query()]) -> None: ...
 
     @get("/req")
-    async def req_query(self, q: Annotated[str, Query()]) -> dict: ...
+    def req_query(self, q: Annotated[str, Query()]) -> dict[str, Any]: ...
 
     @get("/enum-query")
-    async def enum_query(self, c: Annotated[Color, Query()]) -> dict: ...
+    def enum_query(self, c: Annotated[Color, Query()]) -> dict[str, Any]: ...
 
     @get("/enum-query-list")
-    async def enum_query_list(self, c: Annotated[list[Color], Query()]) -> dict: ...
+    def enum_query_list(self, c: Annotated[list[Color], Query()]) -> dict[str, Any]: ...
 
     @get("/enum-header")
-    async def enum_header(
+    def enum_header(
         self, c: Annotated[Color, Header(alias="X-Color")]
-    ) -> dict: ...
+    ) -> dict[str, Any]: ...
 
     @get("/p/{uid}")
-    async def path_enum(self, uid: Color) -> dict: ...
+    def path_enum(self, uid: Color) -> dict[str, Any]: ...
 
     @get("/p/{uid}")
-    async def path_str(self, uid: str) -> dict: ...
+    def path_str(self, uid: str) -> dict[str, Any]: ...
 
     @get("/unknown/{uid}")
-    async def unknown(self, uid: int) -> dict: ...
+    def unknown(self, uid: int) -> dict[str, Any]: ...
 
     @get("/kwonly/{uid}")
-    async def kwonly(self, uid: int, *, a: Annotated[int, Query()] = 0) -> dict: ...
+    def kwonly(self, uid: int, *, a: Annotated[int, Query()] = 0) -> dict[str, Any]: ...
 
     @get("/var/{uid}")
-    async def with_var_kwargs(self, uid: int, **extra: Any) -> dict: ...
+    def with_var_kwargs(self, /, uid: int, **extra: Any) -> dict[str, Any]: ...
 
     @get("/raw")
-    async def raw(self) -> httpx.Response: ...
+    def raw(self) -> httpx2.Response: ...
 
     @get("/item")
-    async def strict_item(self) -> Item: ...
+    def strict_item(self) -> Item: ...
 
     @get("/maybe")
-    async def maybe_item(self) -> Item | None: ...
+    def maybe_item(self) -> Item | None: ...
 
     @get("/slow", timeout=2.5)
-    async def slow(self) -> dict: ...
+    def slow(self) -> dict[str, Any]: ...
 
-    @get("/slow-obj", timeout=httpx.Timeout(1.0))
-    async def slow_obj(self) -> dict: ...
+    @get("/slow-obj", timeout=httpx2.Timeout(1.0))
+    def slow_obj(self) -> dict[str, Any]: ...
 
     @get("/implicit")
-    async def implicit_query(self, q: str = "default") -> dict: ...
+    def implicit_query(self, q: str = "default") -> dict[str, Any]: ...
 
     @get("/doc-meta")
-    async def doc_meta_query(self, q: Annotated[str, "docs"] = "x") -> dict: ...
+    def doc_meta_query(self, q: Annotated[str, "docs"] = "x") -> dict[str, Any]: ...
 
     @get("/cookie")
-    async def with_cookie(
+    def with_cookie(
         self, sid: Annotated[str, Cookie(alias="session")]
-    ) -> dict: ...
+    ) -> dict[str, Any]: ...
 
     @get("/cookies")
-    async def with_cookies(
+    def with_cookies(
         self,
         sid: Annotated[str, Cookie(alias="session")],
         theme: Annotated[str, Cookie()],
         trace: Annotated[str | None, Header(alias="X-Trace")] = None,
         opt: Annotated[str | None, Cookie(alias="opt")] = None,
-    ) -> dict: ...
+    ) -> dict[str, Any]: ...
 
     @get("/cookie-header")
-    async def cookie_plus_cookie_header(
+    def cookie_plus_cookie_header(
         self,
         sid: Annotated[str, Cookie(alias="session")],
         raw: Annotated[str, Header(alias="cookie")],
-    ) -> dict: ...
+    ) -> dict[str, Any]: ...
 
     @get("/bad-cookie-name")
-    async def with_bad_cookie_name(
+    def with_bad_cookie_name(
         self, v: Annotated[str, Cookie(alias="bad name")]
-    ) -> dict: ...
+    ) -> dict[str, Any]: ...
 
     @post("/override-content-type")
-    async def override_content_type(
+    def override_content_type(
         self,
-        data: Annotated[dict, Body()],
+        data: Annotated[dict[str, Any], Body()],
         content_type: Annotated[str, Header(alias="content-type")],
     ) -> None: ...
 
     @post("/cookie-body")
-    async def cookie_with_json_body(
+    def cookie_with_json_body(
         self,
-        data: Annotated[dict, Body()],
+        data: Annotated[dict[str, Any], Body()],
         sid: Annotated[str, Cookie(alias="session")],
     ) -> None: ...
 
     @post("/untyped")
-    async def untyped_body(self, data) -> None: ...
+    def untyped_body(self, data: Any) -> None: ...
 
     @get("/ignored")
-    async def ignored_body(self) -> None: ...
+    def ignored_body(self) -> None: ...
 
 
 @pytest.fixture
-async def fix_client(base_url: str) -> AsyncIterator[FixClient]:
-    async with httpx.AsyncClient(base_url=base_url) as http:
-        yield FixClient(http)
+def fix_client(http: Any) -> FixClient[Any]:
+    return FixClient(http)
 
 
 # --- issue 1: explicit Body() plus an unannotated param is ambiguous ---------
@@ -194,33 +237,33 @@ async def fix_client(base_url: str) -> AsyncIterator[FixClient]:
 def test_explicit_body_plus_unannotated_param_raises() -> None:
     with pytest.raises(TypeError, match="ambiguous"):
 
-        class BadClient(APIClient):
+        class BadClient(APIClient[ClientT]):
             @post("/x")
-            async def f(
-                self, data: Annotated[dict, Body()], flag: str = "on"
+            def f(
+                self, data: Annotated[dict[str, Any], Body()], flag: str = "on"
             ) -> None: ...
 
 
 def test_two_explicit_body_params_raise() -> None:
     with pytest.raises(TypeError, match="ambiguous"):
 
-        class BadClient(APIClient):
+        class BadClient(APIClient[ClientT]):
             @post("/x")
-            async def f(
+            def f(
                 self,
-                data: Annotated[dict, Body()],
-                other: Annotated[dict, Body()],
+                data: Annotated[dict[str, Any], Body()],
+                other: Annotated[dict[str, Any], Body()],
             ) -> None: ...
 
 
 def test_body_combined_with_form_raises() -> None:
     with pytest.raises(TypeError, match="cannot be combined"):
 
-        class BadClient(APIClient):
+        class BadClient(APIClient[ClientT]):
             @post("/x")
-            async def f(
+            def f(
                 self,
-                data: Annotated[dict, Body()],
+                data: Annotated[dict[str, Any], Body()],
                 field: Annotated[str, Form()],
             ) -> None: ...
 
@@ -229,26 +272,38 @@ def test_body_combined_with_form_raises() -> None:
 
 
 async def test_multiple_form_fields_are_all_sent(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.post("/form").mock(return_value=httpx.Response(204))
 
-    await fix_client.submit_form(name="x", age=3)
+    await resolve(fix_client.submit_form(name="x", age=3))
 
     request = route.calls.last.request
     assert request.headers["content-type"] == "application/x-www-form-urlencoded"
     assert request.content == b"name=x&age=3"
 
 
+async def test_form_model_fields_are_sent_by_alias(
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
+) -> None:
+    route = respx_mock.post("/form-model").mock(return_value=httpx.Response(204))
+
+    await resolve(fix_client.submit_form_model(data=LoginModel(user="u", role="admin")))
+
+    request = route.calls.last.request
+    assert request.headers["content-type"] == "application/x-www-form-urlencoded"
+    assert request.content == b"user=u&role=admin"
+
+
 # --- issue 3: Form and File must combine into one multipart body ------------
 
 
 async def test_form_and_file_are_sent_together(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.post("/upload").mock(return_value=httpx.Response(204))
 
-    await fix_client.upload(meta="m", payload=b"data")
+    await resolve(fix_client.upload(meta="m", payload=b"data"))
 
     request = route.calls.last.request
     assert request.headers["content-type"].startswith("multipart/form-data")
@@ -258,22 +313,69 @@ async def test_form_and_file_are_sent_together(
     assert b"data" in request.content
 
 
+def multipart_parts(request: httpx.Request) -> list[tuple[str, object, str | None]]:
+    header = f"Content-Type: {request.headers['content-type']}\r\n\r\n".encode()
+    message = BytesParser(policy=policy.default).parsebytes(header + request.content)
+    return [
+        (
+            str(part.get_param("name", header="content-disposition")),
+            part.get_payload(decode=True),
+            part["content-type"],
+        )
+        for part in message.iter_parts()
+    ]
+
+
+async def test_multipart_form_without_files_is_sent_as_multipart(
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
+) -> None:
+    route = respx_mock.post("/multipart-form").mock(return_value=httpx.Response(204))
+
+    await resolve(
+        fix_client.submit_multipart_form(name="x", tags=["a", "b"], urgent=True)
+    )
+
+    request = route.calls.last.request
+    assert request.headers["content-type"].startswith("multipart/form-data; boundary=")
+    assert multipart_parts(request) == [
+        ("name", b"x", None),
+        ("tags", b"a", None),
+        ("tags", b"b", None),
+        ("urgent", b"true", None),
+    ]
+
+
+async def test_multipart_header_with_file_keeps_generated_boundary(
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
+) -> None:
+    route = respx_mock.post("/multipart-upload").mock(return_value=httpx.Response(204))
+
+    await resolve(fix_client.upload_multipart(meta="m", payload=b"data"))
+
+    request = route.calls.last.request
+    assert request.headers["content-type"].startswith("multipart/form-data; boundary=")
+    assert multipart_parts(request) == [
+        ("meta", b"m", None),
+        ("payload", b"data", "application/octet-stream"),
+    ]
+
+
 async def test_none_form_field_is_skipped(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.post("/form-optional").mock(return_value=httpx.Response(204))
 
-    await fix_client.submit_optional_form(name="x")
+    await resolve(fix_client.submit_optional_form(name="x"))
 
     assert route.calls.last.request.content == b"name=x"
 
 
 async def test_none_file_field_is_skipped(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.post("/upload-optional").mock(return_value=httpx.Response(204))
 
-    await fix_client.upload_optional_file(meta="m")
+    await resolve(fix_client.upload_optional_file(meta="m"))
 
     request = route.calls.last.request
     assert request.headers["content-type"] == "application/x-www-form-urlencoded"
@@ -286,25 +388,27 @@ async def test_none_file_field_is_skipped(
 def test_body_marker_on_get_raises_at_definition_time() -> None:
     with pytest.raises(TypeError, match=r"BadClient\.search: body .*body-supporting"):
 
-        class BadClient(APIClient):
+        class BadClient(APIClient[ClientT]):
             @get("/search")
-            async def search(self, data: Annotated[dict, Body()]) -> dict: ...
+            def search(
+                self, data: Annotated[dict[str, Any], Body()]
+            ) -> dict[str, Any]: ...
 
 
 def test_form_marker_on_get_raises_at_definition_time() -> None:
     with pytest.raises(TypeError, match=r"BadClient\.search: form .*body-supporting"):
 
-        class BadClient(APIClient):
+        class BadClient(APIClient[ClientT]):
             @get("/search")
-            async def search(self, data: Annotated[str, Form()]) -> dict: ...
+            def search(self, data: Annotated[str, Form()]) -> dict[str, Any]: ...
 
 
 def test_file_marker_on_get_raises_at_definition_time() -> None:
     with pytest.raises(TypeError, match=r"BadClient\.search: file .*body-supporting"):
 
-        class BadClient(APIClient):
+        class BadClient(APIClient[ClientT]):
             @get("/search")
-            async def search(self, data: Annotated[bytes, File()]) -> dict: ...
+            def search(self, data: Annotated[bytes, File()]) -> dict[str, Any]: ...
 
 
 def test_unsupported_marker_kind_raises_at_definition_time() -> None:
@@ -314,9 +418,9 @@ def test_unsupported_marker_kind_raises_at_definition_time() -> None:
         r"supported kinds are body, cookie, file, form, header, path, query",
     ):
 
-        class BadClient(APIClient):
+        class BadClient(APIClient[ClientT]):
             @get("/search")
-            async def search(self, q: Annotated[str, Weird()]) -> dict: ...
+            def search(self, q: Annotated[str, Weird()]) -> dict[str, Any]: ...
 
 
 def test_path_marker_without_placeholder_raises_at_definition_time() -> None:
@@ -326,64 +430,64 @@ def test_path_marker_without_placeholder_raises_at_definition_time() -> None:
         r"placeholder in the URL",
     ):
 
-        class BadClient(APIClient):
+        class BadClient(APIClient[ClientT]):
             @get("/static")
-            async def search(self, uid: Annotated[int, Path()]) -> dict: ...
+            def search(self, uid: Annotated[int, Path()]) -> dict[str, Any]: ...
 
 
 # --- issue 5: required non-path params must raise ---------------------------
 
 
 async def test_missing_required_query_param_raises(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.get("/req").mock(return_value=httpx.Response(200, json={}))
 
     with pytest.raises(TypeError, match="q"):
-        await fix_client.req_query()  # type: ignore[call-arg]
+        await resolve(fix_client.req_query())
 
 
 # --- issue 6: unknown/surplus/duplicate arguments must raise ----------------
 
 
-async def test_unknown_keyword_argument_raises(fix_client: FixClient) -> None:
+async def test_unknown_keyword_argument_raises(fix_client: FixClient[Any]) -> None:
     with pytest.raises(TypeError, match="typoo"):
-        await fix_client.unknown(uid=1, typoo=2)  # type: ignore[call-arg]
+        await resolve(fix_client.unknown(uid=1, typoo=2))
 
 
-async def test_surplus_positional_argument_raises(fix_client: FixClient) -> None:
+async def test_surplus_positional_argument_raises(fix_client: FixClient[Any]) -> None:
     with pytest.raises(TypeError, match="too many positional arguments"):
-        await fix_client.unknown(1, 99)  # type: ignore[call-arg]
+        await resolve(fix_client.unknown(1, 99))
 
 
 async def test_positional_cannot_fill_keyword_only_param(
-    fix_client: FixClient,
+    fix_client: FixClient[Any],
 ) -> None:
     with pytest.raises(TypeError, match="too many positional arguments"):
-        await fix_client.kwonly(1, 2)  # type: ignore[misc]
+        await resolve(fix_client.kwonly(1, 2))
 
 
-async def test_duplicate_argument_raises(fix_client: FixClient) -> None:
+async def test_duplicate_argument_raises(fix_client: FixClient[Any]) -> None:
     with pytest.raises(TypeError, match="multiple values"):
-        await fix_client.unknown(1, uid=2)  # type: ignore[misc]
+        await resolve(fix_client.unknown(1, uid=2))
 
 
 async def test_keyword_only_param_is_sent(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/kwonly/1").mock(return_value=httpx.Response(200, json={}))
 
-    await fix_client.kwonly(1, a=5)
+    await resolve(fix_client.kwonly(1, a=5))
 
     assert route.calls.last.request.url.params["a"] == "5"
 
 
 async def test_var_kwargs_are_excluded_from_request(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/var/1").mock(return_value=httpx.Response(200, json={}))
 
-    await fix_client.with_var_kwargs(uid=1, anything="ignored")
+    await resolve(fix_client.with_var_kwargs(uid=1, anything="ignored"))
 
     assert not route.calls.last.request.url.params
 
@@ -392,13 +496,13 @@ async def test_var_kwargs_are_excluded_from_request(
 
 
 async def test_enum_path_value_uses_enum_value(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.route(method="GET").mock(
         return_value=httpx.Response(200, json={})
     )
 
-    await fix_client.path_enum(uid=Color.RED)
+    await resolve(fix_client.path_enum(uid=Color.RED))
 
     assert route.calls.last.request.url.raw_path == b"/p/red"
 
@@ -414,7 +518,7 @@ async def test_enum_path_value_uses_enum_value(
     ],
 )
 async def test_path_values_are_percent_encoded(
-    fix_client: FixClient,
+    fix_client: FixClient[Any],
     respx_mock: respx.MockRouter,
     value: str,
     expected: bytes,
@@ -423,7 +527,7 @@ async def test_path_values_are_percent_encoded(
         return_value=httpx.Response(200, json={})
     )
 
-    await fix_client.path_str(uid=value)
+    await resolve(fix_client.path_str(uid=value))
 
     assert route.calls.last.request.url.raw_path == expected
 
@@ -435,37 +539,37 @@ def test_quote_path_value_unwraps_enum() -> None:
 
 
 async def test_enum_query_value_serializes_to_its_value(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/enum-query").mock(
         return_value=httpx.Response(200, json={})
     )
 
-    await fix_client.enum_query(c=Color.RED)
+    await resolve(fix_client.enum_query(c=Color.RED))
 
     assert route.calls.last.request.url.params["c"] == "red"
 
 
 async def test_enum_list_query_values_serialize_to_their_values(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/enum-query-list").mock(
         return_value=httpx.Response(200, json={})
     )
 
-    await fix_client.enum_query_list(c=[Color.RED, Color.BLUE])
+    await resolve(fix_client.enum_query_list(c=[Color.RED, Color.BLUE]))
 
     assert route.calls.last.request.url.params.get_list("c") == ["red", "blue"]
 
 
 async def test_enum_header_value_serializes_to_its_value(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/enum-header").mock(
         return_value=httpx.Response(200, json={})
     )
 
-    await fix_client.enum_header(c=Color.BLUE)
+    await resolve(fix_client.enum_header(c=Color.BLUE))
 
     assert route.calls.last.request.headers["X-Color"] == "blue"
 
@@ -480,11 +584,11 @@ def test_quote_path_value_encodes_dot_segments() -> None:
 
 
 async def test_post_without_body_param_sends_no_body(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.post("/trigger").mock(return_value=httpx.Response(204))
 
-    await fix_client.trigger(job_id=1)
+    await resolve(fix_client.trigger(job_id=1))
 
     request = route.calls.last.request
     assert request.content == b""
@@ -496,12 +600,12 @@ async def test_post_without_body_param_sends_no_body(
 
 
 async def test_empty_body_raises_for_non_optional_return(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.get("/item").mock(return_value=httpx.Response(204))
 
     with pytest.raises(EmptyResponseError) as exc_info:
-        await fix_client.strict_item()
+        await resolve(fix_client.strict_item())
 
     error = exc_info.value
     assert isinstance(error, HttpxicError)
@@ -512,30 +616,30 @@ async def test_empty_body_raises_for_non_optional_return(
 
 
 async def test_empty_body_returns_none_for_optional_return(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.get("/maybe").mock(return_value=httpx.Response(204))
 
-    assert await fix_client.maybe_item() is None
+    assert await resolve(fix_client.maybe_item()) is None
 
 
 def test_missing_return_annotation_raises_at_definition_time() -> None:
     with pytest.raises(TypeError, match="missing return annotation"):
 
-        class BadClient(APIClient):
+        class BadClient(APIClient[ClientT]):
             @get("/x")
-            async def f(self): ...
+            def f(self): ...  # type: ignore[no-untyped-def]
 
 
-# --- issue 14: timeout is delegated to httpx --------------------------------
+# --- issue 14: timeout is delegated to httpx2 -------------------------------
 
 
 async def test_timeout_is_passed_to_httpx(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/slow").mock(return_value=httpx.Response(200, json={}))
 
-    await fix_client.slow()
+    await resolve(fix_client.slow())
 
     assert route.calls.last.request.extensions["timeout"] == {
         "connect": 2.5,
@@ -546,11 +650,11 @@ async def test_timeout_is_passed_to_httpx(
 
 
 async def test_timeout_object_is_passed_to_httpx(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/slow-obj").mock(return_value=httpx.Response(200, json={}))
 
-    await fix_client.slow_obj()
+    await resolve(fix_client.slow_obj())
 
     assert route.calls.last.request.extensions["timeout"] == {
         "connect": 1.0,
@@ -564,13 +668,13 @@ async def test_timeout_object_is_passed_to_httpx(
 
 
 async def test_raw_response_return_type_bypasses_adapter(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.get("/raw").mock(return_value=httpx.Response(200, text="not json"))
 
-    response = await fix_client.raw()
+    response = await resolve(fix_client.raw())
 
-    assert isinstance(response, httpx.Response)
+    assert isinstance(response, httpx2.Response)
     assert response.text == "not json"
 
 
@@ -601,25 +705,26 @@ def test_serializer_options_are_not_shared() -> None:
     overrides = {"exclude_none": True}
     built = _serializer_options(overrides)  # type: ignore[arg-type]
     assert built is not overrides
-    assert built == {"exclude_none": True}
+    assert built == {"by_alias": True, "exclude_none": True}
+    assert _serializer_options({"by_alias": False}) == {"by_alias": False}
 
 
 async def test_unannotated_param_defaults_to_query(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/implicit").mock(return_value=httpx.Response(200, json={}))
 
-    await fix_client.implicit_query()
+    await resolve(fix_client.implicit_query())
 
     assert route.calls.last.request.url.params["q"] == "default"
 
 
 async def test_annotated_without_marker_metadata_defaults_to_query(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/doc-meta").mock(return_value=httpx.Response(200, json={}))
 
-    await fix_client.doc_meta_query()
+    await resolve(fix_client.doc_meta_query())
 
     assert route.calls.last.request.url.params["q"] == "x"
 
@@ -638,33 +743,33 @@ def test_marker_from_annotation_finds_marker_in_later_union_member() -> None:
 
 
 async def test_cookie_marker_sends_with_alias(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/cookie").mock(return_value=httpx.Response(200, json={}))
 
-    await fix_client.with_cookie(sid="abc")
+    await resolve(fix_client.with_cookie(sid="abc"))
 
     assert route.calls.last.request.headers["cookie"] == "session=abc"
 
 
 async def test_cookie_marker_does_not_warn_about_per_request_cookies(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/cookie").mock(return_value=httpx.Response(200, json={}))
 
     with warnings.catch_warnings():
         warnings.simplefilter("error", DeprecationWarning)
-        await fix_client.with_cookie(sid="abc")
+        await resolve(fix_client.with_cookie(sid="abc"))
 
     assert "cookie" in route.calls.last.request.headers
 
 
 async def test_multiple_cookies_are_joined_and_none_is_skipped(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/cookies").mock(return_value=httpx.Response(200, json={}))
 
-    await fix_client.with_cookies(sid="abc", theme="dark", trace="t-1")
+    await resolve(fix_client.with_cookies(sid="abc", theme="dark", trace="t-1"))
 
     request = route.calls.last.request
     assert request.headers["cookie"] == "session=abc; theme=dark"
@@ -672,13 +777,13 @@ async def test_multiple_cookies_are_joined_and_none_is_skipped(
 
 
 async def test_explicit_cookie_header_is_preserved_before_cookie_markers(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.get("/cookie-header").mock(
         return_value=httpx.Response(200, json={})
     )
 
-    await fix_client.cookie_plus_cookie_header(sid="abc", raw="consent=yes")
+    await resolve(fix_client.cookie_plus_cookie_header(sid="abc", raw="consent=yes"))
 
     assert route.calls.last.request.headers["cookie"] == "consent=yes; session=abc"
 
@@ -695,25 +800,29 @@ async def test_explicit_cookie_header_is_preserved_before_cookie_markers(
         "\x7f",
     ],
 )
-async def test_forbidden_cookie_value_raises(fix_client: FixClient, value: str) -> None:
+async def test_forbidden_cookie_value_raises(
+    fix_client: FixClient[Any], value: str
+) -> None:
     with pytest.raises(ValueError, match="forbidden"):
-        await fix_client.with_cookie(sid=value)
+        await resolve(fix_client.with_cookie(sid=value))
 
 
-async def test_forbidden_cookie_name_raises(fix_client: FixClient) -> None:
+async def test_forbidden_cookie_name_raises(fix_client: FixClient[Any]) -> None:
     with pytest.raises(ValueError, match="forbidden"):
-        await fix_client.with_bad_cookie_name(v="ok")
+        await resolve(fix_client.with_bad_cookie_name(v="ok"))
 
 
 async def test_header_alias_overrides_default_header_case_insensitively(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.post("/override-content-type").mock(
         return_value=httpx.Response(204)
     )
 
-    await fix_client.override_content_type(
-        data={"a": 1}, content_type="application/vnd.custom+json"
+    await resolve(
+        fix_client.override_content_type(
+            data={"a": 1}, content_type="application/vnd.custom+json"
+        )
     )
 
     headers = route.calls.last.request.headers
@@ -721,11 +830,11 @@ async def test_header_alias_overrides_default_header_case_insensitively(
 
 
 async def test_cookie_header_survives_alongside_a_json_body(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.post("/cookie-body").mock(return_value=httpx.Response(204))
 
-    await fix_client.cookie_with_json_body(data={"a": 1}, sid="abc")
+    await resolve(fix_client.cookie_with_json_body(data={"a": 1}, sid="abc"))
 
     request = route.calls.last.request
     assert request.headers["cookie"] == "session=abc"
@@ -734,11 +843,11 @@ async def test_cookie_header_survives_alongside_a_json_body(
 
 
 async def test_untyped_body_param_is_sent_as_json(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     route = respx_mock.post("/untyped").mock(return_value=httpx.Response(204))
 
-    await fix_client.untyped_body({"a": 1})
+    await resolve(fix_client.untyped_body({"a": 1}))
 
     request = route.calls.last.request
     assert request.headers["content-type"] == "application/json"
@@ -746,30 +855,76 @@ async def test_untyped_body_param_is_sent_as_json(
 
 
 async def test_none_return_type_discards_non_empty_body(
-    fix_client: FixClient, respx_mock: respx.MockRouter
+    fix_client: FixClient[Any], respx_mock: respx.MockRouter
 ) -> None:
     respx_mock.get("/ignored").mock(return_value=httpx.Response(200, json={"a": 1}))
 
-    assert await fix_client.ignored_body() is None
+    assert await resolve(fix_client.ignored_body()) is None
 
 
 async def test_header_alias_still_applied_alongside_json_body(
-    respx_mock: respx.MockRouter, base_url: str
+    respx_mock: respx.MockRouter, http: Any
 ) -> None:
-    class HeaderBodyClient(APIClient):
+    class HeaderBodyClient(APIClient[ClientT]):
         @post("/items")
-        async def create(
+        def create(
             self,
-            data: Annotated[dict, Body()],
+            data: Annotated[dict[str, Any], Body()],
             trace: Annotated[str | None, Header(alias="X-Trace")] = None,
-        ) -> dict: ...
+        ) -> dict[str, Any]: ...
 
     route = respx_mock.post("/items").mock(return_value=httpx.Response(200, json={}))
 
-    async with httpx.AsyncClient(base_url=base_url) as http:
-        await HeaderBodyClient(http).create(data={"a": 1}, trace="t-1")
+    await resolve(HeaderBodyClient(http).create(data={"a": 1}, trace="t-1"))
 
     request = route.calls.last.request
     assert request.headers["X-Trace"] == "t-1"
     assert request.headers["content-type"] == "application/json"
     assert json.loads(request.content) == {"a": 1}
+
+
+SINCE = datetime(2026, 1, 2, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    ("window", "query"),
+    [
+        (
+            Window(since=SINCE, tags={"a"}),
+            {"since": ["2026-01-02T00:00:00Z"], "tags": ["a"]},
+        ),
+        (
+            Window(since=SINCE, tags={"a"}, color=Color.RED, q="ada", limit=5),
+            {
+                "since": ["2026-01-02T00:00:00Z"],
+                "tags": ["a"],
+                "color": ["red"],
+                "q": ["ada"],
+                "limit": ["5"],
+            },
+        ),
+    ],
+)
+async def test_query_model_is_expanded_into_params(
+    fix_client: FixClient[Any],
+    respx_mock: respx.MockRouter,
+    window: Window,
+    query: dict[str, list[str]],
+) -> None:
+    route = respx_mock.get("/window").respond(json={})
+
+    await resolve(fix_client.list_window(window=window))
+
+    assert parse_qs(route.calls.last.request.url.query.decode()) == query
+
+
+def test_query_param_conflicting_with_model_field_raises() -> None:
+    with pytest.raises(TypeError, match="'limit'"):
+
+        class ConflictClient(APIClient[ClientT]):
+            @get("/window")
+            def list_window(
+                self,
+                window: Annotated[Window, Query()],
+                limit: Annotated[int | None, Query()] = None,
+            ) -> dict[str, Any]: ...
