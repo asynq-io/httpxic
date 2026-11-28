@@ -109,7 +109,7 @@ class FixClient(APIClient[ClientT]):
     def list_window(
         self,
         window: Annotated[Window, Query()],
-        limit: Annotated[int | None, Query()] = None,
+        page_size: Annotated[int | None, Query()] = None,
     ) -> dict[str, Any]: ...
 
     @post("/form-optional")
@@ -918,16 +918,13 @@ async def test_query_model_is_expanded_into_params(
     assert parse_qs(route.calls.last.request.url.query.decode()) == query
 
 
-async def test_explicit_query_param_overrides_model_field(
-    fix_client: FixClient[Any], respx_mock: respx.MockRouter
-) -> None:
-    route = respx_mock.get("/window").respond(json={})
+def test_query_param_conflicting_with_model_field_raises() -> None:
+    with pytest.raises(TypeError, match="'limit'"):
 
-    await resolve(
-        fix_client.list_window(
-            window=Window(since=SINCE, tags=set(), limit=5), limit=50
-        )
-    )
-
-    query = parse_qs(route.calls.last.request.url.query.decode())
-    assert query["limit"] == ["50"]
+        class ConflictClient(APIClient[ClientT]):
+            @get("/window")
+            def list_window(
+                self,
+                window: Annotated[Window, Query()],
+                limit: Annotated[int | None, Query()] = None,
+            ) -> dict[str, Any]: ...

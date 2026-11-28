@@ -30,6 +30,7 @@ uv add httpxic
 uv add 'httpxic[codegen]'         # `httpxic generate`, see below
 uv add 'httpxic[opentelemetry]'   # OpenTelemetry tracing, see `instrument`
 uv add 'httpxic[retries]'         # tenacity, see Retries
+uv add 'httpxic[ws]'              # WebSockets, see below
 ```
 
 ## Usage
@@ -229,7 +230,8 @@ def show_query(client: UserClient[httpx2.Client]) -> None:
     client.list_users(UserQuery(page=2, id__in=[1, 2]))
 ```
 
-Parameters declared next to the model win over its fields on name clashes.
+A model field and another query parameter sharing a name raise `TypeError` when the
+class is declared.
 
 ### Pagination
 
@@ -287,7 +289,12 @@ because retrying a stream that already produced events would replay them.
 
 ```python
 import httpx2
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from httpxic import APIClient, ClientT, get
 
@@ -602,6 +609,63 @@ class SlowStreamClient(APIClient[ClientT]):
 `if TYPE_CHECKING:`, since `httpxic` resolves the annotation to find the event
 model.
 
+## WebSockets
+
+`@websocket` (from `httpxic.websockets`, needs the `ws` extra) declares a
+WebSocket endpoint with the same path, query, header and cookie parameters as
+any other endpoint. Annotate it `-> WebSocket[Sent, Received]`; messages are
+JSON text frames, serialized from `Sent` and validated into `Received`. Calling
+it returns a context manager - `with` on an `httpx2.Client`, `async with` on an
+`httpx2.AsyncClient`:
+
+```python
+from typing import Annotated
+
+import httpx2
+from pydantic import BaseModel
+
+from httpxic import APIClient, ClientT, Query
+from httpxic.websockets import AsyncWebSocket, WebSocket, websocket
+
+
+class Outgoing(BaseModel):
+    text: str
+
+
+class Incoming(BaseModel):
+    text: str
+
+
+class ChatClient(APIClient[ClientT]):
+    @websocket("/rooms/{room}", subprotocols=["chat.v1"])
+    def join(
+        self, room: str, token: Annotated[str, Query()]
+    ) -> WebSocket[Outgoing, Incoming]: ...
+
+
+def main(client: ChatClient[httpx2.Client]) -> None:
+    with client.join("general", token="t") as ws:
+        ws.send(Outgoing(text="hi"))
+        print(ws.receive(timeout=2).text)
+        for message in ws:  # ends when the server closes with code 1000
+            print(message.text)
+
+
+async def amain(client: ChatClient[httpx2.AsyncClient]) -> None:
+    async with client.join("general", token="t") as ws:
+        await ws.send(Outgoing(text="hi"))
+        async for message in ws:
+            print(message.text)
+```
+
+Besides the endpoint options, `@websocket` accepts `subprotocols`,
+`max_message_size_bytes`, `queue_size`, `keepalive_ping_interval_seconds` and
+`keepalive_ping_timeout_seconds`. Iteration re-raises any close other than 1000.
+`ws.session` is the underlying `httpx2` session, for pings, binary frames or
+closing with a custom code. Errors (`WebSocketUpgradeError` on a failed
+handshake, `WebSocketDisconnect`, ...) come from `httpx2.websockets`. There is
+no `retry` or `raise_for_status` for WebSockets.
+
 ## Client options
 
 `APIClient(http_client, *, instrument=False, decode_options=None)` wraps a
@@ -688,10 +752,47 @@ than something to handle at runtime.
 
 ## Escape hatch
 
-Anything the decorators do not cover can be written by hand with `request()`
-and `stream()`. Both pass straight through to `httpx2` without checking the
-status code - call `response.raise_for_status()` yourself - and follow the
-client mode:
+A request the decorators cannot describe can be written by hand with
+`@request()`. The method returns a `Call` - what to send, plus a sync `parse`
+that turns the response into the result - and httpxic sends it, awaiting on an
+`httpx2.AsyncClient`, so one method serves both client modes:
+
+```python
+import httpx2
+from pydantic import BaseModel
+
+from httpxic import APIClient, Call, ClientT, request
+
+
+class User(BaseModel):
+    id: int
+
+
+class UserClient(APIClient[ClientT]):
+    @request()
+    def current_user(self, auth_token: str) -> Call[User]:
+        return Call(
+            "GET",
+            "/users/me",
+            headers={"Authorization": f"Bearer {auth_token}"},
+            parse=lambda response: User.model_validate_json(response.content),
+        )
+
+
+user = UserClient(httpx2.Client(...)).current_user("t")  # User
+user = await UserClient(httpx2.AsyncClient(...)).current_user("t")  # User
+```
+
+`Call(method, url, *, parse, raise_for_status=True, **options)` takes the same
+per-request options as `httpx2` (`headers`, `params`, `json`, `content`, ...).
+`parse` receives the response after `raise_for_status()`, unless
+`raise_for_status=False`. The method body runs at call time, so `parse` may
+close over its arguments. `@request(retry=...)` wraps the send, the status check
+and `parse`, like on `@get`; the method itself runs once.
+
+Streams and multi-request flows can use `request()` and `stream()` directly.
+Both pass straight through to `httpx2` without checking the status code - call
+`response.raise_for_status()` yourself - and follow the client mode:
 
 | Method                        | `httpx2.Client`                      | `httpx2.AsyncClient`                          |
 | ----------------------------- | ----------------------------------- | -------------------------------------------- |
@@ -703,30 +804,18 @@ client mode:
 
 ```python
 import httpx2
-from pydantic import BaseModel
 
 from httpxic import APIClient
 
 
-class User(BaseModel):
-    id: int
-
-
-class ManualClient(APIClient[httpx2.Client]):
-    def current_user(self, auth_token: str) -> User:
-        response = self.request(
-            "GET", "/users/me", headers={"Authorization": f"Bearer {auth_token}"}
-        )
-        response.raise_for_status()
-        return User.model_validate_json(response.content)
-
+class LogClient(APIClient[httpx2.Client]):
     def tail_log(self) -> None:
         with self.stream("GET", "/logs") as response:
             for event in httpx2.EventSource(response):
                 print(event.data)
 
 
-class AsyncManualClient(APIClient[httpx2.AsyncClient]):
+class AsyncLogClient(APIClient[httpx2.AsyncClient]):
     async def tail_log(self) -> None:
         async with self.stream("GET", "/logs") as response:
             async for event in httpx2.EventSource(response):

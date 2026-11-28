@@ -12,8 +12,10 @@ from .decorators import (
     patch,
     post,
     put,
+    request,
     sse,
 )
+from .endpoints import Call
 from .exceptions import EmptyResponseError, HttpxicError
 from .params import Body, Cookie, File, Form, Header, Param, Path, Query
 from .types import (
@@ -30,6 +32,7 @@ __version__ = version("httpxic")
 __all__ = [
     "APIClient",
     "Body",
+    "Call",
     "ClientT",
     "Cookie",
     "DecodeOptions",
@@ -56,5 +59,6 @@ __all__ = [
     "patch",
     "post",
     "put",
+    "request",
     "sse",
 ]

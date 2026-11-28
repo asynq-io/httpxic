@@ -4,11 +4,20 @@ from typing import TYPE_CHECKING, Concatenate, Literal, Protocol
 
 from typing_extensions import Unpack
 
-from .endpoints import Endpoint, P, PaginatedEndpoint, R, SelfT, SSEEndpoint
+from .endpoints import (
+    Endpoint,
+    P,
+    PaginatedEndpoint,
+    R,
+    RequestEndpoint,
+    SelfT,
+    SSEEndpoint,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
 
+    from .endpoints import Call
     from .types import EncodeOptions, EndpointOptions, NextRequest, RetryDecorator
 
 __all__ = [
@@ -20,6 +29,7 @@ __all__ = [
     "patch",
     "post",
     "put",
+    "request",
     "sse",
 ]
 
@@ -28,6 +38,12 @@ class _EndpointDecorator(Protocol):
     def __call__(
         self, func: Callable[Concatenate[SelfT, P], R], /
     ) -> Endpoint[P, R]: ...
+
+
+class _RequestDecorator(Protocol):
+    def __call__(
+        self, func: Callable[Concatenate[SelfT, P], Call[R]], /
+    ) -> RequestEndpoint[P, R]: ...
 
 
 class _SSEDecorator(Protocol):
@@ -258,5 +274,20 @@ def paginated(
             request_options=options,
             retry=retry,
         )
+
+    return wrap
+
+
+def request(*, retry: RetryDecorator | None = None) -> _RequestDecorator:
+    """Declare the decorated method as a hand-written request.
+
+    The method returns a ``Call`` describing what to send and how to parse the
+    response; httpxic sends it - awaiting on an ``httpx2.AsyncClient`` - and
+    checks the status in between. ``retry`` wraps the send, the status check
+    and ``parse``; the method itself runs once per call.
+    """
+
+    def wrap(func: Callable[Concatenate[SelfT, P], Call[R]]) -> RequestEndpoint[P, R]:
+        return RequestEndpoint(func, retry=retry)
 
     return wrap

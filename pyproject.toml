@@ -43,6 +43,9 @@ codegen = [
     "datamodel-code-generator>=0.83,<0.84",
     "jinja2>=3.1"
 ]
+ws = [
+    "httpx2[ws]>=2.13.1",
+]
 
 
 [dependency-groups]
@@ -60,6 +63,7 @@ test = [
     "pytest-repeat",
     "pytest-timeout",
     "pytest-httpx2>=1.0.0",
+    "httpx2[ws]",
     "respx>=0.23.1",
 ]
 

@@ -21,9 +21,9 @@ from typing import (
 from urllib.parse import quote
 
 import httpx2
-from httpx2 import EventSource, ServerSentEvent
+from httpx2 import ServerSentEvent
 from pydantic import BaseModel, TypeAdapter
-from typing_extensions import ParamSpec, Self
+from typing_extensions import ParamSpec, Self, Unpack
 
 from .exceptions import EmptyResponseError
 from .params import Body, Param, Path, Query
@@ -35,7 +35,13 @@ if TYPE_CHECKING:
     from .client import APIClient
     from .types import DecodeOptions, RetryDecorator
 
-__all__ = ["Endpoint", "PaginatedEndpoint", "SSEEndpoint"]
+__all__ = [
+    "Call",
+    "Endpoint",
+    "PaginatedEndpoint",
+    "RequestEndpoint",
+    "SSEEndpoint",
+]
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -291,6 +297,29 @@ def _validate_params(
         raise TypeError(msg)
 
 
+def _validate_query_models(
+    func: Any, params: list[_ResolvedParam], hints: dict[str, Any]
+) -> None:
+    owners: dict[str, str] = {}
+    for p in params:
+        if p.kind != "query":
+            continue
+        tp = _strip_annotated(hints.get(p.name))
+        if isinstance(tp, type) and issubclass(tp, BaseModel):
+            wire_names = [
+                f.serialization_alias or n for n, f in tp.model_fields.items()
+            ]
+        else:
+            wire_names = [p.field_name]
+        for wire_name in wire_names:
+            if (owner := owners.setdefault(wire_name, p.name)) != p.name:
+                msg = (
+                    f"{func.__qualname__}: query parameter {wire_name!r} of "
+                    f"{p.name!r} conflicts with {owner!r}"
+                )
+                raise TypeError(msg)
+
+
 def _normalize_value(value: Any) -> Any:
     """Unwrap enums (also inside lists/tuples) so they serialize by value."""
     if isinstance(value, enum.Enum):
@@ -541,17 +570,17 @@ def _build_config(  # noqa: PLR0913
     *,
     serializer_options: EncodeOptions | None,
     raise_for_status: bool,
+    message_type: Callable[[Any, Any], Any],
     stream: bool = False,
 ) -> _EndpointConfig:
     has_body = method in _BODY_METHODS
     path_names = frozenset(_PATH_PATTERN.findall(path))
     signature = inspect.signature(func)
     hints = typing.get_type_hints(func, include_extras=True)
-    return_type = _return_type(func, hints)
-    if stream:
-        return_type = _event_type(func, return_type)
+    return_type = message_type(func, _return_type(func, hints))
     params = _categorize_params(func, signature, path_names, hints, has_body=has_body)
     _validate_params(func, params, path_names, has_body=has_body)
+    _validate_query_models(func, params, hints)
     raw_response = return_type is (ServerSentEvent if stream else httpx2.Response)
     return _EndpointConfig(
         qualname=func.__qualname__,
@@ -575,8 +604,45 @@ def _no_retry(func: Callable[..., Any]) -> Callable[..., Any]:
     return func
 
 
+def _reject_coroutine_function(func: Callable[..., Any]) -> None:
+    if inspect.iscoroutinefunction(func):
+        msg = (
+            f"{func.__qualname__}: declare endpoints with a plain 'def' - the "
+            f"httpx2 client passed to APIClient decides whether calls are async"
+        )
+        raise TypeError(msg)
+
+
+class _MethodDescriptor(Generic[P, R]):
+    @overload
+    def __get__(self, instance: None, owner: type[Any]) -> Self: ...
+
+    @overload
+    def __get__(
+        self, instance: APIClient[httpx2.Client], owner: type[Any]
+    ) -> Callable[P, R]: ...
+
+    @overload
+    def __get__(
+        self, instance: APIClient[httpx2.AsyncClient], owner: type[Any]
+    ) -> Callable[P, Coroutine[Any, Any, R]]: ...
+
+    def __get__(
+        self, instance: APIClient[Any] | None, owner: type[Any]
+    ) -> Self | Callable[..., Any]:
+        if instance is None:
+            return self
+        return types.MethodType(self, instance)
+
+    def __call__(
+        self, client: APIClient[Any], /, *args: P.args, **kwargs: P.kwargs
+    ) -> Any:
+        raise NotImplementedError
+
+
 class _BaseEndpoint(Generic[P, R]):
     _stream: ClassVar[bool] = False
+    _option_keys: ClassVar[frozenset[str]] = EndpointOptions.__optional_keys__
     __name__: str
 
     def __init__(  # noqa: PLR0913
@@ -590,13 +656,8 @@ class _BaseEndpoint(Generic[P, R]):
         request_options: EndpointOptions,
         retry: RetryDecorator | None = None,
     ) -> None:
-        if inspect.iscoroutinefunction(func):
-            msg = (
-                f"{func.__qualname__}: declare endpoints with a plain 'def' - the "
-                f"httpx2 client passed to APIClient decides whether calls are async"
-            )
-            raise TypeError(msg)
-        unknown = request_options.keys() - EndpointOptions.__optional_keys__
+        _reject_coroutine_function(func)
+        unknown = request_options.keys() - self._option_keys
         if unknown:
             names = ", ".join(sorted(unknown))
             msg = f"{func.__qualname__}: unknown request option(s) {names}"
@@ -607,6 +668,7 @@ class _BaseEndpoint(Generic[P, R]):
             path,
             serializer_options=serializer_options,
             raise_for_status=raise_for_status,
+            message_type=self._message_type,
             stream=self._stream,
         )
         self._method = method
@@ -615,6 +677,10 @@ class _BaseEndpoint(Generic[P, R]):
         self._send = decorate(self._send_once)
         self._asend = decorate(self._asend_once)
         functools.update_wrapper(self, func)
+
+    @staticmethod
+    def _message_type(_func: Any, return_type: Any, /) -> Any:
+        return return_type
 
     def _send_once(
         self, client: APIClient[httpx2.Client], url: str, options: RequestOptions
@@ -647,28 +713,8 @@ class _BaseEndpoint(Generic[P, R]):
         raise NotImplementedError
 
 
-class Endpoint(_BaseEndpoint[P, R]):
+class Endpoint(_BaseEndpoint[P, R], _MethodDescriptor[P, R]):
     """A declared request; returns ``R``, or a coroutine of it on an async client."""
-
-    @overload
-    def __get__(self, instance: None, owner: type[Any]) -> Self: ...
-
-    @overload
-    def __get__(
-        self, instance: APIClient[httpx2.Client], owner: type[Any]
-    ) -> Callable[P, R]: ...
-
-    @overload
-    def __get__(
-        self, instance: APIClient[httpx2.AsyncClient], owner: type[Any]
-    ) -> Callable[P, Coroutine[Any, Any, R]]: ...
-
-    def __get__(
-        self, instance: APIClient[Any] | None, owner: type[Any]
-    ) -> Self | Callable[..., Any]:
-        if instance is None:
-            return self
-        return types.MethodType(self, instance)
 
     def __call__(
         self, client: APIClient[Any], /, *args: P.args, **kwargs: P.kwargs
@@ -720,14 +766,16 @@ class SSEEndpoint(_IteratorEndpoint[P, R]):
     """A declared event stream; an iterator of ``R``, async on an async client."""
 
     _stream = True
+    _message_type = staticmethod(_event_type)
 
     def _iter(self, client: APIClient[Any], arguments: dict[str, Any]) -> Iterator[R]:
         url, options = _prepare_request(self._config, arguments, self._request_options)
-        with client.stream(self._method, url, **options) as response:
+        with client.http.sse(url, method=self._method, **options) as source:
+            response = source.response
             if self._config.raise_for_status and not response.is_success:
                 response.read()
                 response.raise_for_status()
-            for event in EventSource(response):
+            for event in source:
                 yield cast(
                     "R", _parse_event(self._config, event, client.decode_options)
                 )
@@ -736,11 +784,12 @@ class SSEEndpoint(_IteratorEndpoint[P, R]):
         self, client: APIClient[httpx2.AsyncClient], arguments: dict[str, Any]
     ) -> AsyncIterator[R]:
         url, options = _prepare_request(self._config, arguments, self._request_options)
-        async with client.stream(self._method, url, **options) as response:
+        async with client.http.sse(url, method=self._method, **options) as source:
+            response = source.response
             if self._config.raise_for_status and not response.is_success:
                 await response.aread()
                 response.raise_for_status()
-            async for event in EventSource(response):
+            async for event in source:
                 yield cast(
                     "R", _parse_event(self._config, event, client.decode_options)
                 )
@@ -796,3 +845,66 @@ class PaginatedEndpoint(_IteratorEndpoint[P, R]):
             page = cast("R", await self._asend(client, url, options))
             yield page
             options = self._next_options(options, page)
+
+
+class Call(Generic[R]):
+    """What a ``@request`` method sends, and how its response becomes ``R``.
+
+    ``parse`` receives the response after ``raise_for_status()``, which is
+    skipped with ``raise_for_status=False``.
+    """
+
+    __slots__ = ("method", "options", "parse", "raise_for_status", "url")
+
+    def __init__(
+        self,
+        method: str,
+        url: str,
+        *,
+        parse: Callable[[httpx2.Response], R],
+        raise_for_status: bool = True,
+        **options: Unpack[RequestOptions],
+    ) -> None:
+        self.method = method
+        self.url = url
+        self.parse = parse
+        self.raise_for_status = raise_for_status
+        self.options = options
+
+    def resolve(self, response: httpx2.Response) -> R:
+        if self.raise_for_status:
+            response.raise_for_status()
+        return self.parse(response)
+
+
+class RequestEndpoint(_MethodDescriptor[P, R]):
+    """A hand-written request; returns ``R``, or a coroutine of it on an async client."""
+
+    __name__: str
+
+    def __init__(
+        self, func: Callable[..., Call[R]], *, retry: RetryDecorator | None
+    ) -> None:
+        _reject_coroutine_function(func)
+        self._func = func
+        decorate = retry or _no_retry
+        self._send = decorate(self._send_once)
+        self._asend = decorate(self._asend_once)
+        functools.update_wrapper(self, func)
+
+    def _send_once(self, client: APIClient[httpx2.Client], call: Call[R]) -> R:
+        response = client.request(call.method, call.url, **call.options)
+        return call.resolve(response)
+
+    async def _asend_once(
+        self, client: APIClient[httpx2.AsyncClient], call: Call[R]
+    ) -> R:
+        response = await client.request(call.method, call.url, **call.options)
+        return call.resolve(response)
+
+    def __call__(
+        self, client: APIClient[Any], /, *args: P.args, **kwargs: P.kwargs
+    ) -> R | Coroutine[Any, Any, R]:
+        call = self._func(client, *args, **kwargs)
+        send = self._asend if client.is_async else self._send
+        return cast("R | Coroutine[Any, Any, R]", send(client, call))
